@@ -232,6 +232,7 @@ function connect() {
 
 function onState(previous) {
   renderStatus();
+  renderStorageGate();
   // The first state: draw the page the address asks for.
   if (!previous) return void navigate();
   if (['overview', 'tasks', 'runs'].includes(route.view)) render();
@@ -1121,6 +1122,33 @@ Always use these details when a form asks for them. Never accept marketing email
   if (MOBILE) void renderStorage();
 }
 
+/**
+ * The phone app's first-run screen: TaskON keeps everything in a folder on the phone, which must be chosen before
+ * the app is used. It comes back if the folder can no longer be reached.
+ */
+function renderStorageGate() {
+  if (!MOBILE || !state) return;
+  let gate = $('#storage-gate');
+  if (state.storageReady !== false) {
+    gate?.remove();
+    return;
+  }
+  if (gate) return;
+  gate = document.createElement('div');
+  gate.id = 'storage-gate';
+  gate.className = 'gate';
+  gate.innerHTML = `<div class="gate-box" role="dialog" aria-labelledby="gate-title">
+    <span class="brand-mark">Task<span>ON</span></span>
+    <h2 id="gate-title">Choose TaskON’s folder</h2>
+    <p>TaskON keeps everything in one folder on this phone: your settings and API key, your tasks and every run’s log,
+      as files you can see and back up.</p>
+    <p class="hint">Pick or create a folder (for example Documents/TaskON), then tap <strong>Use this folder</strong> and
+      <strong>Allow</strong>. Keep it private: anyone who can open the folder can read your API key.</p>
+    <button type="button" class="btn primary" data-action="storage-pick">Choose a folder</button>
+  </div>`;
+  document.body.append(gate);
+}
+
 /** The phone app: where tasks, run logs and settings are kept, and the folder picker. */
 async function renderStorage() {
   const box = $('#storage-box');
@@ -1138,12 +1166,11 @@ async function renderStorage() {
       <div class="summary"><strong>${esc(info.name)}</strong></div></div>
     <p class="hint" style="margin:0 0 10px">${
       inFolder
-        ? 'Tasks, run logs and settings are saved in this folder as JSON files, so you can see and back them up. Your API key stays in TaskON’s private storage.'
-        : 'Tasks, run logs and settings are kept inside TaskON; uninstalling the app deletes them. Choose a folder on the phone to keep them there instead.'
-    } The browser’s logins and cache always stay inside the app.</p>
+        ? 'Settings, your API key (key.json), tasks and every run’s log are saved in this folder as files you can see and back up. Keep the folder private: anyone who can open it can read your key.'
+        : 'No folder is chosen yet. TaskON needs one to keep its files.'
+    } The browser’s logins and cache stay inside the app: Android does not let an app move them.</p>
     <div class="row">
-      <button type="button" class="btn small primary" data-action="storage-pick">${inFolder ? 'Choose another folder…' : 'Choose a folder…'}</button>
-      ${inFolder ? '<button type="button" class="btn small" data-action="storage-reset">Use TaskON’s own storage</button>' : ''}
+      <button type="button" class="btn small primary" data-action="storage-pick">${inFolder ? 'Move to another folder…' : 'Choose a folder…'}</button>
     </div>`;
 }
 
@@ -1348,13 +1375,7 @@ async function act(action, id, el) {
       return api('POST', '/browser/show');
     case 'storage-pick': {
       const info = await api('POST', '/storage/pick');
-      toast(`Files are now kept in ${info.name}`);
-      return renderStorage();
-    }
-    case 'storage-reset': {
-      if (!confirm('Keep the files in TaskON’s own storage again? They are copied back; the folder keeps its copy.')) return;
-      await api('POST', '/storage/reset');
-      toast('Files are kept in TaskON’s own storage');
+      toast(`TaskON’s files are kept in ${info.name}`);
       return renderStorage();
     }
   }

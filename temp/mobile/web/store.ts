@@ -100,16 +100,18 @@ export type RunListItem = Omit<Run, 'steps' | 'instructions'> & { stepCount: num
 // --- Settings ------------------------------------------------------------------------------------------------------
 
 /**
- * The API key is kept apart, in private/key.json, which the app always keeps in its private storage: settings.json may
- * live in a folder the user chose, where other apps can read it.
+ * The API key, in key.json next to the settings: in the folder the user chose, with everything else of TaskON's.
+ * Earlier builds kept it in settings.json, then in the app's private storage (private/key.json); both are still read.
  */
-const KEY_FILE = 'private/key.json';
+const KEY_FILE = 'key.json';
+const OLD_KEY_FILE = 'private/key.json';
 
 export function loadSettings(): MobileSettings {
   const stored = readJson<Partial<MobileSettings>>('settings.json', {});
-  const key = readJson<{ apiKey?: string | null } | null>(KEY_FILE, null);
+  const key =
+    readJson<{ apiKey?: string | null } | null>(KEY_FILE, null) ??
+    readJson<{ apiKey?: string | null } | null>(OLD_KEY_FILE, null);
   const settings = { ...DEFAULT_SETTINGS, ...stored, provider: { ...DEFAULT_SETTINGS.provider, ...stored.provider } };
-  // A key saved before it was kept apart is still in settings.json; the next save moves it.
   const apiKey = key ? (key.apiKey ?? undefined) : settings.provider.apiKey;
   if (apiKey) settings.provider.apiKey = apiKey;
   else delete settings.provider.apiKey;
@@ -120,6 +122,7 @@ export function saveSettings(settings: MobileSettings): void {
   const { apiKey, ...provider } = settings.provider;
   writeJson(KEY_FILE, { apiKey: apiKey ?? null });
   writeJson('settings.json', { ...settings, provider });
+  files.remove(OLD_KEY_FILE);
 }
 
 /** Settings as the page sees them: the API key is never sent, only whether one is saved and its last characters. */

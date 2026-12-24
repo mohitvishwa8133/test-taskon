@@ -6,7 +6,7 @@ import { resolveProfile } from '@src/llm';
 import type { ProviderKind } from '@src/llm';
 import type { AgentEvent } from '@src/ui/protocol';
 import { providerModels, testModel } from '../../desktop/models';
-import { call, onEvent } from './native';
+import { call, inApp, onEvent } from './native';
 import { browserScreen } from './host';
 import {
   deleteRun,
@@ -37,6 +37,19 @@ let tasks: Task[] = loadTasks();
 const runs = new Map<string, RunListItem>();
 const queue: string[] = [];
 let active: { run: Run; abort: AbortController; save: () => void } | null = null;
+/**
+ * Whether the user has chosen TaskON's folder on the phone. Choosing one is required: until then the setup screen
+ * covers the app and no task starts. Outside the app (a plain browser) there is no folder to choose.
+ */
+let storageReady = !inApp;
+void call<{ kind?: string }>('storage.info')
+  .then(info => {
+    storageReady = info.kind === 'folder';
+    changed();
+    void processQueue();
+  })
+  .catch(() => undefined);
+
 /** The site being signed in to in the app's browser, while the user does it. */
 let signIn: { url: string } | null = null;
 
@@ -149,6 +162,7 @@ function stateSnapshot() {
     attention: attentionView(),
     queue: [...queue],
     signIn: !!signIn,
+    storageReady,
   };
 }
 
@@ -244,8 +258,9 @@ function throttledSave(run: Run): () => void {
 }
 
 async function processQueue(): Promise<void> {
-  // One run at a time, and none while the user signs in to a site in the app's browser.
-  if (active || signIn || !queue.length) return;
+  // One run at a time, none while the user signs in to a site in the app's browser, and none before TaskON's folder
+  // is chosen.
+  if (active || signIn || !storageReady || !queue.length) return;
   const id = queue.shift()!;
   const run = loadRun(id);
   if (!run || run.status !== 'queued') return void processQueue();
@@ -519,13 +534,15 @@ async function api(method: string, url: URL, body: Body): Promise<{ status: numb
   // Where the files are kept: the app's private storage, or a folder chosen with Android's folder picker.
   if (what === 'storage') {
     if (!id && method === 'GET') return ok(await call('storage.info'));
-    if (id === 'pick' || id === 'reset') {
-      if (method !== 'POST') throw new HttpError(405, 'Use POST.');
-      if (active || queue.length) throw new HttpError(409, 'A task is running or waiting. Change the folder when none is.');
-      const info = await call(id === 'pick' ? 'storage.pick' : 'storage.reset');
-      // Every file the page keeps in memory is written again, so the new place has the latest of each.
+    if (id === 'pick' && method === 'POST') {
+      if (active) throw new HttpError(409, 'A task is running. Change the folder when it has finished.');
+      const info = await call<{ kind?: string }>('storage.pick');
+      // Every file the page keeps in memory is written again, so the new folder has the latest of each.
       saveSettings(settings);
       saveTasks(tasks);
+      storageReady = info.kind === 'folder';
+      changed();
+      void processQueue();
       return ok(info);
     }
   }
