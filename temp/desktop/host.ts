@@ -182,6 +182,31 @@ export class DesktopBrowser {
     });
   }
 
+  /**
+   * A picture of the tab the agent is on, for the dashboard's live view: what Chrome shows there now, window or not.
+   * Null when there is no page to picture, or Chrome did not answer in time.
+   */
+  async screenshot(): Promise<{ image: string; url: string; title: string } | null> {
+    const tabId = this.#activeTab;
+    if (tabId === null) return null;
+    const page = await this.#page(tabId).catch(() => null);
+    if (!page || page.isClosed()) return null;
+    try {
+      const shot = await withTimeout(
+        this.rawSend<{ data: string }>(mainSessionId(page), 'Page.captureScreenshot', {
+          format: 'jpeg',
+          quality: 60,
+          optimizeForSpeed: true,
+        }),
+        4_000,
+      );
+      const title = await withTimeout(page.title(), 1_000).catch(() => '');
+      return { image: shot.data, url: page.url(), title };
+    } catch {
+      return null;
+    }
+  }
+
   // --- Tabs ------------------------------------------------------------------------------------------------------
 
   #tabIdOf(target: Target): number | undefined {

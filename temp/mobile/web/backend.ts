@@ -6,11 +6,13 @@ import { resolveProfile } from '@src/llm';
 import type { ProviderKind } from '@src/llm';
 import type { AgentEvent } from '@src/ui/protocol';
 import { providerModels, testModel } from '../../desktop/models';
+import { createAssistant } from '../../desktop/assistant';
 import { call, inApp, onEvent } from './native';
 import { browserScreen } from './host';
 import {
   deleteRun,
   listItem,
+  loadChat,
   loadRun,
   loadRuns,
   loadSettings,
@@ -18,13 +20,14 @@ import {
   nextRun,
   parseSites,
   publicSettings,
+  saveChat,
   saveRun,
   saveSettings,
   saveTasks,
   validTask,
 } from './store';
 import type { MobileSettings, Run, RunListItem, RunStep, Task } from './store';
-import { runTask, toolNames } from './runner';
+import { resolveMobileModel, runTask, toolNames } from './runner';
 import type { AttentionAnswer, AttentionRequest } from './runner';
 
 /** The longest tool result kept in a run's log. */
@@ -183,6 +186,7 @@ function enqueue(task: Task, trigger: Run['trigger']): Run[] {
       taskName: task.name,
       url,
       instructions: task.instructions,
+      autonomy: task.autonomy ?? 'normal',
       trigger,
       batchId,
       ...(sites.length > 1 ? { site: { index: i + 1, total: sites.length } } : {}),
@@ -275,7 +279,7 @@ async function processQueue(): Promise<void> {
   changed();
   try {
     const end = await runTask(
-      { url: run.url, instructions: run.instructions },
+      { url: run.url, instructions: run.instructions, autonomy: run.autonomy },
       { settings, signal: abort.signal, onEvent: recorder(run, save), attend: attendFor(run, save) },
     );
     run.turns = end.turns;
@@ -395,11 +399,73 @@ function updateSettings(
   if (input.promptMode === 'default' || input.promptMode === 'custom') next.promptMode = input.promptMode;
   if (typeof input.customPrompt === 'string') next.customPrompt = input.customPrompt;
   if (typeof input.headless === 'boolean') next.headless = input.headless;
+  if (typeof input.actionDelay === 'number' && Number.isFinite(input.actionDelay)) {
+    next.actionDelay = Math.min(60, Math.max(0, Math.round(input.actionDelay * 10) / 10));
+  }
   if (typeof input.turnCap === 'number') next.turnCap = Math.min(500, Math.max(1, Math.round(input.turnCap)));
   if (typeof input.keepRuns === 'number') next.keepRuns = Math.min(5000, Math.max(10, Math.round(input.keepRuns)));
   settings = next;
   saveSettings(settings);
 }
+
+// --- The assistant -------------------------------------------------------------------------------------------------
+
+function stopTask(id: string): void {
+  for (const runId of [...queue]) {
+    const run = loadRun(runId);
+    if (run?.taskId === id) unqueue(run);
+  }
+  if (active?.run.taskId === id) active.abort.abort();
+  changed();
+}
+
+function taskById(id: string): Task {
+  const task = tasks.find(t => t.id === id);
+  if (!task) throw new Error('No such task');
+  return task;
+}
+
+/** The chat that knows the tasks, the log and the prompt, and changes them through the same rules as the page. */
+const assistant = createAssistant({
+  device: 'this phone',
+  model: async () => (await resolveMobileModel(settings)).chat,
+  settings: () => settings,
+  tasks: () => tasks,
+  runs: () => stateSnapshot().runs,
+  loadRun: id => (active?.run.id === id ? active.run : loadRun(id)),
+  activeRunId: () => active?.run.id ?? null,
+  waitingFor: () => attention?.message ?? null,
+  defaultPrompt,
+  createTask: input => {
+    const task = validTask(input as Partial<Task>);
+    tasks = [...tasks, task];
+    saveTasks(tasks);
+    changed();
+    return task;
+  },
+  updateTask: (id, input) => {
+    const task = validTask(input as Partial<Task>, taskById(id));
+    tasks = tasks.map(t => (t.id === id ? task : t));
+    saveTasks(tasks);
+    changed();
+    return task;
+  },
+  deleteTask: id => {
+    taskById(id);
+    tasks = tasks.filter(t => t.id !== id);
+    saveTasks(tasks);
+    changed();
+  },
+  runTask: id => enqueue(taskById(id), 'manual').map(run => run.id),
+  stopTask,
+  updateSettings: input => {
+    updateSettings(input as Parameters<typeof updateSettings>[0]);
+    changed();
+  },
+  load: () => loadChat<unknown>(),
+  save: saveChat,
+  changed: view => broadcast('chat', view),
+});
 
 type Body = Record<string, unknown>;
 
@@ -513,6 +579,29 @@ async function api(method: string, url: URL, body: Body): Promise<{ status: numb
     }
   }
 
+  if (what === 'chat') {
+    if (!id && method === 'GET') return ok(assistant.view());
+    if (id === 'prompt' && method === 'GET') return ok(assistant.prompt());
+    if (!id && method === 'POST') {
+      try {
+        return ok(assistant.send(body.text), 202);
+      } catch (error) {
+        throw new HttpError(409, error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (id === 'stop' && method === 'POST') {
+      assistant.stop();
+      return ok({ ok: true });
+    }
+    try {
+      if (id === 'new' && method === 'POST') return ok(assistant.newChat());
+      if (id === 'open' && method === 'POST') return ok(assistant.open(body.id));
+    } catch (error) {
+      throw new HttpError(409, error instanceof Error ? error.message : String(error));
+    }
+    if (id && method === 'DELETE') return ok(assistant.remove(id));
+  }
+
   if (what === 'attention' && id && method === 'POST') {
     if (!attention || attention.id !== id) throw new HttpError(409, 'The task is no longer waiting for this.');
     const input = body as { answer?: string; data?: string };
@@ -540,6 +629,7 @@ async function api(method: string, url: URL, body: Body): Promise<{ status: numb
       // Every file the page keeps in memory is written again, so the new folder has the latest of each.
       saveSettings(settings);
       saveTasks(tasks);
+      assistant.persist();
       storageReady = info.kind === 'folder';
       changed();
       void processQueue();

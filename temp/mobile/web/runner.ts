@@ -9,6 +9,8 @@ import { agentSystemPrompt } from '@src/agent/prompt';
 import { toolsForRun } from '@src/agent/tools';
 import type { ResolvedModel } from '@src/agent/run';
 import { createAgentSession, layerPort } from '@src/extension/agent-session';
+import { approvalMessage, autonomyNote, autonomyOf, paced } from '../../desktop/autonomy';
+import type { Autonomy } from '../../desktop/autonomy';
 import { createModel, readModelInfo, resolveProfile } from '@src/llm';
 import { appendEntry, createConversation, deleteConversation } from '@src/store/conversations';
 import type { AgentEvent } from '@src/ui/protocol';
@@ -65,11 +67,13 @@ export async function resolveMobileModel(settings: MobileSettings): Promise<Reso
 export interface TaskInput {
   url?: string;
   instructions: string;
+  /** How freely the agent acts; 'normal' when left out. */
+  autonomy?: Autonomy;
 }
 
 /** A step the run hands to the person: a CAPTCHA, a sign-in, a password, or a question. */
 export interface AttentionRequest {
-  kind: 'takeover' | 'input' | 'user-step';
+  kind: 'takeover' | 'input' | 'user-step' | 'approve';
   message: string;
   site: string;
 }
@@ -126,9 +130,12 @@ async function withTimeout(
 }
 
 type AskHandler = UserPrompt['ask'];
+type ConfirmHandler = UserPrompt['confirm'];
 
 /** The run in progress answers the layer's ask_user; with no run, nobody does. */
 let currentAsk: AskHandler | null = null;
+/** The run in progress answers a request for approval, under "ask me first"; otherwise it is declined. */
+let currentConfirm: ConfirmHandler | null = null;
 let controller: Promise<Controller> | null = null;
 
 /** One controller for the app's life, as in the extension: it listens to the tabs from its start. */
@@ -138,7 +145,7 @@ function sharedController(): Promise<Controller> {
     tabs: mobileTabs,
     epochStore: fileEpochStore,
     prompt: {
-      confirm: async () => 'decline',
+      confirm: (request, signal) => (currentConfirm ? currentConfirm(request, signal) : Promise.resolve('decline')),
       ask: (request, signal) => (currentAsk ? currentAsk(request, signal) : Promise.resolve({ outcome: 'cancel' })),
     },
   }).catch(error => {
@@ -152,7 +159,10 @@ function sharedController(): Promise<Controller> {
 export async function runTask(task: TaskInput, options: RunOptions): Promise<LoopEnd> {
   const { settings } = options;
   const model = await resolveMobileModel(settings);
-  const attend = !settings.headless ? options.attend : undefined;
+  const level = autonomyOf(task.autonomy);
+  // "Ask me first" shows the browser whatever the setting says; "on its own" never waits for the user.
+  const shown = level === 'ask' || !settings.headless;
+  const attend = shown && level !== 'free' ? options.attend : undefined;
   // Every tab the run opens, its own and the pages' popups, is closed when it ends.
   const opened = new Set<number>();
   const stopWatching = mobileTabs.onCreated(tab => opened.add(tab.tabId));
@@ -165,9 +175,24 @@ export async function runTask(task: TaskInput, options: RunOptions): Promise<Loo
       await mobileTabs.activate(request.tabId).catch(() => undefined);
       return withTimeout(attend, { kind: request.kind, message: request.message, site: request.origin }, signal);
     };
+    currentConfirm = async (request, signal) => {
+      // A payment is never approved here; anything else is the user's to allow, under "ask me first".
+      if (level !== 'ask' || !attend || request.category === 'pay') return 'decline';
+      await mobileTabs.activate(request.tabId).catch(() => undefined);
+      const answer = await withTimeout(
+        attend,
+        { kind: 'approve', message: approvalMessage(request), site: request.site },
+        signal,
+      );
+      return answer.outcome === 'continue' ? 'approve' : 'decline';
+    };
     // Auto mode: submits, sends and deletes run without asking. Payments, access grants, secret fields and page
     // prompt dialogs stay refused by the hand-over policy that createAgentSession sets.
-    const autoWrites = (): WriteDecision => ({ decision: 'run', by: 'auto', canRemember: false });
+    // Under "ask me first", with someone there to ask, each of them waits for the user's OK instead.
+    const autoWrites = (): WriteDecision =>
+      level === 'ask' && attend
+        ? { decision: 'ask', canRemember: false }
+        : { decision: 'run', by: 'auto', canRemember: false };
     const session = createAgentSession(controller, {
       decideWrite: autoWrites,
       urlPolicy: { allow: [], deny: [], blocked: [] },
@@ -176,7 +201,7 @@ export async function runTask(task: TaskInput, options: RunOptions): Promise<Loo
 
     const tab = await mobileTabs.open(task.url || 'about:blank');
     opened.add(tab.tabId);
-    if (!settings.headless) void browserScreen.show('TaskON is working here', tab.tabId);
+    if (shown) void browserScreen.show('TaskON is working here', tab.tabId);
     if (task.url) await mobileTabs.load?.(tab.tabId, task.url, 60_000).catch(() => undefined);
     await session.share(tab.tabId);
 
@@ -196,10 +221,10 @@ export async function runTask(task: TaskInput, options: RunOptions): Promise<Loo
       system: `${systemPrompt(
         settings,
         tools.map(t => t.name),
-      )}\n\n${presenceNote(!!attend)}`,
+      )}\n\n${presenceNote(!!attend)}${autonomyNote(level, !!attend)}`,
       tools,
       mode: () => 'auto',
-      layer: layerPort(session),
+      layer: paced(layerPort(session), settings.actionDelay),
       // A payment is never handed over (the user wants none done); a password, an access grant or a page's prompt
       // dialog is, when the browser is shown, and the run goes on once they continue.
       host: {
@@ -224,6 +249,7 @@ export async function runTask(task: TaskInput, options: RunOptions): Promise<Loo
     return end;
   } finally {
     currentAsk = null;
+    currentConfirm = null;
     stopWatching();
     for (const tabId of opened) await mobileTabs.close(tabId).catch(() => undefined);
     void browserScreen.hide();

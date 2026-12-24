@@ -11,6 +11,8 @@ import { agentSystemPrompt } from '@src/agent/prompt';
 import { toolsForRun } from '@src/agent/tools';
 import type { ResolvedModel } from '@src/agent/run';
 import { createAgentSession, layerPort } from '@src/extension/agent-session';
+import { approvalMessage, autonomyNote, autonomyOf, paced } from './autonomy';
+import type { Autonomy } from './autonomy';
 import { createModel, readModelInfo, resolveProfile } from '@src/llm';
 import { appendEntry, createConversation, deleteConversation } from '@src/store/conversations';
 import type { AgentEvent } from '@src/ui/protocol';
@@ -95,12 +97,14 @@ export async function resolveDesktopModel(settings: DesktopSettings): Promise<Re
 export interface TaskInput {
   url?: string;
   instructions: string;
+  /** How freely the agent acts; 'normal' when left out. */
+  autonomy?: Autonomy;
 }
 
 /** A step the run hands to the person at the dashboard: a CAPTCHA, a sign-in, a password, or a question. */
 export interface AttentionRequest {
   /** takeover: do something in the Chrome window; input: type a short answer; user-step: a step only a person may do. */
-  kind: 'takeover' | 'input' | 'user-step';
+  kind: 'takeover' | 'input' | 'user-step' | 'approve';
   message: string;
   site: string;
 }
@@ -114,6 +118,11 @@ export interface RunOptions {
   settings: DesktopSettings;
   signal: AbortSignal;
   onEvent: (event: AgentEvent) => void;
+  /**
+   * Given a way to picture the page the agent is on once Chrome is up, and null when Chrome has closed: the
+   * dashboard's live view of a run.
+   */
+  onBrowser?: (screen: (() => Promise<{ image: string; url: string; title: string } | null>) | null) => void;
   /** Overrides the settings' choice, for the command line's --headed. */
   headless?: boolean;
   /**
@@ -133,7 +142,7 @@ const SEARCH_FALLBACK = `If a search engine (such as Google) shows a CAPTCHA, an
 function presenceNote(attended: boolean): string {
   return attended
     ? `## This run\n\nThe task runs in a visible Chrome window, started from the user's dashboard. ${SEARCH_FALLBACK}\n\nWhen a step on a site the task needs is for a person (a CAPTCHA or "verify you are human" check, a sign-in, a password), call ask_user with kind "takeover": the user sees your message in the dashboard, does the step in the Chrome window, and presses Continue. If they cancel, or do not answer in 15 minutes, carry on without that step or stop, and say why.`
-    : `## This run\n\nThe task runs unattended, in the background, with no window: nobody is watching and nobody can answer. ${SEARCH_FALLBACK}\n\nAny other step that needs a person (a CAPTCHA on a site the task needs, a sign-in, a password, a payment) cannot be done in this run: ask_user and such steps fail at once. When that happens, finish with done, outcome "failed" or "partial", and say plainly that the site needs a person for that step. Never say that the user declined: nobody was asked.`;
+    : `## This run\n\nThe task runs unattended: nobody is watching and nobody can answer. ${SEARCH_FALLBACK}\n\nAny other step that needs a person (a CAPTCHA on a site the task needs, a sign-in, a password, a payment) cannot be done in this run: ask_user and such steps fail at once. When that happens, finish with done, outcome "failed" or "partial", and say plainly that the site needs a person for that step. Never say that the user declined: nobody was asked.`;
 }
 
 /** The hand-over's message, for a step the layer refused as the user's own. */
@@ -173,15 +182,18 @@ async function withTimeout(
 export async function runTask(task: TaskInput, options: RunOptions): Promise<LoopEnd> {
   const { settings } = options;
   const model = await resolveDesktopModel(settings);
-  const headless = options.headless ?? settings.headless;
-  // Someone can do a step only in a window they can see.
-  const attend = !headless ? options.attend : undefined;
+  const level = autonomyOf(task.autonomy);
+  // "Ask me first" needs a window the user can see, whatever the setting says.
+  const headless = level === 'ask' ? false : (options.headless ?? settings.headless);
+  // Someone can do a step only in a window they can see; "on its own" never waits for them.
+  const attend = !headless && level !== 'free' ? options.attend : undefined;
   const browser = await DesktopBrowser.launch({
     executablePath: chromePath(settings),
     profileDir: PROFILE_DIR,
     headless,
   });
   let conversationId: string | undefined;
+  options.onBrowser?.(() => browser.screenshot());
   try {
     const controller = await Controller.create({
       attacher: browser.attacher,
@@ -190,7 +202,17 @@ export async function runTask(task: TaskInput, options: RunOptions): Promise<Loo
       // ask_user: in a visible window the person at the dashboard answers; unattended, it fails at once. A sensitive
       // action needing approval never reaches here in Auto mode except on a page with no site, which is declined.
       prompt: {
-        confirm: async () => 'decline',
+        confirm: async (request, signal) => {
+          // A payment is never approved here; anything else is the user's to allow, under "ask me first".
+          if (level !== 'ask' || !attend || request.category === 'pay') return 'decline';
+          await browser.tabs.activate(request.tabId).catch(() => undefined);
+          const answer = await withTimeout(
+            attend,
+            { kind: 'approve', message: approvalMessage(request), site: request.site },
+            signal,
+          );
+          return answer.outcome === 'continue' ? 'approve' : 'decline';
+        },
         ask: async (request, signal) => {
           if (!attend) return { outcome: 'cancel' };
           await browser.tabs.activate(request.tabId).catch(() => undefined);
@@ -204,7 +226,11 @@ export async function runTask(task: TaskInput, options: RunOptions): Promise<Loo
     });
     // Auto mode: submits, sends and deletes run without asking. Payments, access grants, secret fields and page
     // prompt dialogs stay refused by the hand-over policy that createAgentSession sets.
-    const autoWrites = (): WriteDecision => ({ decision: 'run', by: 'auto', canRemember: false });
+    // Under "ask me first", with someone there to ask, each of them waits for the user's OK instead.
+    const autoWrites = (): WriteDecision =>
+      level === 'ask' && attend
+        ? { decision: 'ask', canRemember: false }
+        : { decision: 'run', by: 'auto', canRemember: false };
     const session = createAgentSession(controller, {
       decideWrite: autoWrites,
       urlPolicy: { allow: [], deny: [], blocked: [] },
@@ -231,10 +257,10 @@ export async function runTask(task: TaskInput, options: RunOptions): Promise<Loo
       system: `${systemPrompt(
         settings,
         tools.map(t => t.name),
-      )}\n\n${presenceNote(!!attend)}`,
+      )}\n\n${presenceNote(!!attend)}${autonomyNote(level, !!attend)}`,
       tools,
       mode: () => 'auto',
-      layer: layerPort(session),
+      layer: paced(layerPort(session), settings.actionDelay),
       // A step that is the user's own: a payment is never handed over (the user wants none done); a password, an
       // access grant or a page's prompt dialog is, in a visible window, and the run goes on once they continue.
       host: {
@@ -258,6 +284,7 @@ export async function runTask(task: TaskInput, options: RunOptions): Promise<Loo
     await controller.closeSession(session);
     return end;
   } finally {
+    options.onBrowser?.(null);
     await browser.close();
     // The run's log is kept by the caller; the conversation in memory is not needed after it.
     if (conversationId) await deleteConversation(conversationId).catch(() => undefined);
@@ -282,7 +309,8 @@ export function openSignIn(settings: DesktopSettings, url: string): Promise<Sign
   mkdirSync(PROFILE_DIR, { recursive: true });
   const chrome = spawn(
     chromePath(settings),
-    [`--user-data-dir=${PROFILE_DIR}`, '--no-first-run', '--no-default-browser-check', '--new-window', url],
+    // With no address, Chrome opens on its own start page: the user goes where they like.
+    [`--user-data-dir=${PROFILE_DIR}`, '--no-first-run', '--no-default-browser-check', '--new-window', ...(url ? [url] : [])],
     { stdio: 'ignore', windowsHide: false },
   );
   return new Promise((resolve, reject) => {

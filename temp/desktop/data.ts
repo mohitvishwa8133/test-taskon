@@ -17,6 +17,8 @@ export interface DesktopSettings {
   /** Chrome or Edge to run; empty finds one. */
   chromePath: string;
   turnCap: number;
+  /** Seconds the agent waits before each action on a page; 0 is no pause. */
+  actionDelay: number;
   /** The newest this many runs are kept. */
   keepRuns: number;
   /** The sites the user signed in to through the sign-in window, newest first: a record, not proof the login lasts. */
@@ -32,6 +34,7 @@ export const DEFAULT_SETTINGS: DesktopSettings = {
   headless: true,
   chromePath: '',
   turnCap: 50,
+  actionDelay: 0,
   keepRuns: 200,
   signIns: [],
 };
@@ -42,6 +45,9 @@ export type Schedule =
   | { type: 'interval'; every: number; unit: 'minutes' | 'hours' | 'days' }
   /** At a local time, on the given weekdays (0 is Sunday); no days means every day. */
   | { type: 'daily'; time: string; days: number[] };
+
+/** How freely the agent acts in a task: see temp/desktop/autonomy.ts. */
+export type Autonomy = 'ask' | 'normal' | 'free';
 
 export interface Task {
   id: string;
@@ -54,6 +60,8 @@ export interface Task {
   /** What the agent should do. */
   instructions: string;
   schedule: Schedule;
+  /** Left out in tasks from earlier versions: 'normal'. */
+  autonomy?: Autonomy;
   enabled: boolean;
   nextRunAt: string | null;
   lastRunId?: string;
@@ -86,6 +94,7 @@ export interface Run {
   taskName: string;
   url: string;
   instructions: string;
+  autonomy?: Autonomy;
   trigger: 'manual' | 'schedule';
   /** The runs one start of a task made, one per site, share this id. */
   batchId?: string;
@@ -247,6 +256,7 @@ export function validTask(input: Partial<Task> & { url?: string }, existing?: Ta
     urls,
     instructions,
     schedule,
+    autonomy: (['ask', 'normal', 'free'] as const).find(a => a === input.autonomy) ?? existing?.autonomy ?? 'normal',
     enabled,
     nextRunAt: enabled ? (nextRun(schedule, now)?.toISOString() ?? null) : null,
     lastRunId: existing?.lastRunId,
@@ -287,4 +297,17 @@ export function loadRuns(): Run[] {
     if (run) runs.push(run);
   }
   return runs.sort((a, b) => b.queuedAt.localeCompare(a.queuedAt));
+}
+
+// --- The assistant's chat ------------------------------------------------------------------------------------------
+
+const CHAT_FILE = resolve(DATA_DIR, 'chat.json');
+
+export function loadChat<T>(): T[] {
+  const stored = readJson<T[]>(CHAT_FILE, []);
+  return Array.isArray(stored) ? stored : [];
+}
+
+export function saveChat(messages: unknown[]): void {
+  writeJson(CHAT_FILE, messages);
 }

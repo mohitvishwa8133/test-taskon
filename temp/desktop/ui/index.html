@@ -31,6 +31,12 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z" /></svg>
             Task log
           </a>
+          <a href="#/chat" data-nav="chat">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20 4H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h3v3.5L11.5 17H20a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1zM8 9h8M8 12.5h5" />
+            </svg>
+            Assistant
+          </a>
           <a href="#/settings" data-nav="settings">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path
@@ -128,6 +134,15 @@
               </label>
             </div>
           </fieldset>
+          <label class="field">
+            <span>How freely the agent acts</span>
+            <select name="autonomy">
+              <option value="ask">Ask me first: I allow each submit, send, delete and upload</option>
+              <option value="normal" selected>Normal: it acts itself and hands sign-ins and checks to me</option>
+              <option value="free">On its own: it never waits for me</option>
+            </select>
+            <span class="hint" id="autonomy-hint"></span>
+          </label>
           <label class="switch">
             <input type="checkbox" name="enabled" checked />
             <span>Enabled: scheduled runs happen while the dashboard is open</span>

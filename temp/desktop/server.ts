@@ -14,10 +14,12 @@ import { agentSystemPrompt } from '@src/agent/prompt';
 import { resolveProfile } from '@src/llm';
 import type { ProviderKind } from '@src/llm';
 import { providerModels, testModel } from './models';
+import { createAssistant } from './assistant';
 import type { AgentEvent } from '@src/ui/protocol';
 import {
   deleteRun,
   listItem,
+  loadChat,
   loadRun,
   loadRuns,
   loadSettings,
@@ -25,13 +27,14 @@ import {
   nextRun,
   parseSites,
   publicSettings,
+  saveChat,
   saveRun,
   saveSettings,
   saveTasks,
   validTask,
 } from './data';
 import type { DesktopSettings, Run, RunListItem, RunStep, Task } from './data';
-import { openSignIn, runTask, toolNames } from './runner';
+import { openSignIn, resolveDesktopModel, runTask, toolNames } from './runner';
 import type { AttentionAnswer, AttentionRequest, SignInWindow } from './runner';
 
 const PORT = Number(process.env.NB_PORT) || 4777;
@@ -50,6 +53,8 @@ let tasks: Task[] = loadTasks();
 const runs = new Map<string, RunListItem>();
 const queue: string[] = [];
 let active: { run: Run; abort: AbortController; save: () => void } | null = null;
+/** Pictures the page the running task is on, while its Chrome is up: the run page's live view. */
+let liveScreen: (() => Promise<{ image: string; url: string; title: string } | null>) | null = null;
 
 /** A step the running task waits on the person for, shown as a card in the dashboard. */
 interface Attention extends AttentionRequest {
@@ -111,17 +116,20 @@ let signIn: SignInWindow | null = null;
 function signInEnded(window: SignInWindow, url: string): void {
   if (signIn !== window) return;
   signIn = null;
-  let site = url;
-  try {
-    site = new URL(url).hostname.replace(/^(www|accounts)\./, '');
-  } catch {
-    // Kept as it was given.
+  // Opened with no site, to browse freely: there is no one site to put on the list.
+  if (url) {
+    let site = url;
+    try {
+      site = new URL(url).hostname.replace(/^(www|accounts)\./, '');
+    } catch {
+      // Kept as it was given.
+    }
+    settings = {
+      ...settings,
+      signIns: [{ site, at: new Date().toISOString() }, ...settings.signIns.filter(s => s.site !== site)].slice(0, 50),
+    };
+    saveSettings(settings);
   }
-  settings = {
-    ...settings,
-    signIns: [{ site, at: new Date().toISOString() }, ...settings.signIns.filter(s => s.site !== site)].slice(0, 50),
-  };
-  saveSettings(settings);
   changed();
   void processQueue();
 }
@@ -179,6 +187,7 @@ function enqueue(task: Task, trigger: Run['trigger']): Run[] {
       taskName: task.name,
       url,
       instructions: task.instructions,
+      autonomy: task.autonomy ?? 'normal',
       trigger,
       batchId,
       ...(sites.length > 1 ? { site: { index: i + 1, total: sites.length } } : {}),
@@ -273,8 +282,14 @@ async function processQueue(): Promise<void> {
   changed();
   try {
     const end = await runTask(
-      { url: run.url, instructions: run.instructions },
-      { settings, signal: abort.signal, onEvent: recorder(run, save), attend: attendFor(run, save) },
+      { url: run.url, instructions: run.instructions, autonomy: run.autonomy },
+      {
+        settings,
+        signal: abort.signal,
+        onEvent: recorder(run, save),
+        attend: attendFor(run, save),
+        onBrowser: screen => (liveScreen = screen),
+      },
     );
     run.turns = end.turns;
     run.usage = { input: end.usage.input, output: end.usage.output };
@@ -295,6 +310,7 @@ async function processQueue(): Promise<void> {
   tasks = tasks.map(t => (t.id === run.taskId ? { ...t, lastRunId: run.id, lastStatus: run.status } : t));
   saveTasks(tasks);
   active = null;
+  liveScreen = null;
   pruneRuns();
   changed();
   void processQueue();
@@ -412,11 +428,73 @@ function updateSettings(input: Partial<DesktopSettings> & { provider?: Record<st
   if (typeof input.customPrompt === 'string') next.customPrompt = input.customPrompt;
   if (typeof input.headless === 'boolean') next.headless = input.headless;
   if (typeof input.chromePath === 'string') next.chromePath = input.chromePath.trim();
+  if (typeof input.actionDelay === 'number' && Number.isFinite(input.actionDelay)) {
+    next.actionDelay = Math.min(60, Math.max(0, Math.round(input.actionDelay * 10) / 10));
+  }
   if (typeof input.turnCap === 'number') next.turnCap = Math.min(500, Math.max(1, Math.round(input.turnCap)));
   if (typeof input.keepRuns === 'number') next.keepRuns = Math.min(5000, Math.max(10, Math.round(input.keepRuns)));
   settings = next;
   saveSettings(settings);
 }
+
+// --- The assistant -------------------------------------------------------------------------------------------------
+
+function stopTask(id: string): void {
+  for (const runId of [...queue]) {
+    const run = loadRun(runId);
+    if (run?.taskId === id) unqueue(run);
+  }
+  if (active?.run.taskId === id) active.abort.abort();
+  changed();
+}
+
+function taskById(id: string): Task {
+  const task = tasks.find(t => t.id === id);
+  if (!task) throw new Error('No such task');
+  return task;
+}
+
+/** The chat that knows the tasks, the log and the prompt, and changes them through the same rules as the page. */
+const assistant = createAssistant({
+  device: 'this computer',
+  model: async () => (await resolveDesktopModel(settings)).chat,
+  settings: () => settings,
+  tasks: () => tasks,
+  runs: () => stateSnapshot().runs,
+  loadRun: id => (active?.run.id === id ? active.run : loadRun(id)),
+  activeRunId: () => active?.run.id ?? null,
+  waitingFor: () => attention?.message ?? null,
+  defaultPrompt,
+  createTask: input => {
+    const task = validTask(input as Partial<Task>);
+    tasks = [...tasks, task];
+    saveTasks(tasks);
+    changed();
+    return task;
+  },
+  updateTask: (id, input) => {
+    const task = validTask(input as Partial<Task>, taskById(id));
+    tasks = tasks.map(t => (t.id === id ? task : t));
+    saveTasks(tasks);
+    changed();
+    return task;
+  },
+  deleteTask: id => {
+    taskById(id);
+    tasks = tasks.filter(t => t.id !== id);
+    saveTasks(tasks);
+    changed();
+  },
+  runTask: id => enqueue(taskById(id), 'manual').map(run => run.id),
+  stopTask,
+  updateSettings: input => {
+    updateSettings(input as Parameters<typeof updateSettings>[0]);
+    changed();
+  },
+  load: () => loadChat<unknown>(),
+  save: saveChat,
+  changed: view => broadcast('chat', view),
+});
 
 async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const parts = url.pathname.split('/').filter(Boolean).slice(1);
@@ -514,6 +592,11 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
     const run = id ? (active?.run.id === id ? active.run : loadRun(id)) : null;
     if (!run) throw new HttpError(404, 'No such run');
     if (!action && method === 'GET') return json(res, 200, run);
+    // The live view: a picture of the page the agent is on now. Nothing once the run has ended.
+    if (action === 'screen' && method === 'GET') {
+      const shot = active?.run.id === id && liveScreen ? await liveScreen() : null;
+      return json(res, 200, shot ?? { image: null });
+    }
     if (action === 'stop' && method === 'POST') {
       if (active?.run.id === id) active.abort.abort();
       else if (queue.includes(run.id)) {
@@ -529,6 +612,30 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
       changed();
       return json(res, 200, { ok: true });
     }
+  }
+
+  if (what === 'chat') {
+    if (!id && method === 'GET') return json(res, 200, assistant.view());
+    if (id === 'prompt' && method === 'GET') return json(res, 200, assistant.prompt());
+    if (!id && method === 'POST') {
+      const { text } = await body<{ text?: string }>(req);
+      try {
+        return json(res, 202, assistant.send(text));
+      } catch (error) {
+        throw new HttpError(409, error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (id === 'stop' && method === 'POST') {
+      assistant.stop();
+      return json(res, 200, { ok: true });
+    }
+    try {
+      if (id === 'new' && method === 'POST') return json(res, 200, assistant.newChat());
+      if (id === 'open' && method === 'POST') return json(res, 200, assistant.open((await body<{ id?: string }>(req)).id));
+    } catch (error) {
+      throw new HttpError(409, error instanceof Error ? error.message : String(error));
+    }
+    if (id && method === 'DELETE') return json(res, 200, assistant.remove(id));
   }
 
   // The person's answer to the card: Continue (with a typed answer for a question) or Cancel.
@@ -547,14 +654,17 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise
     if (!id && method === 'POST') {
       if (active) throw new HttpError(409, 'A task is running. Sign in when it has finished.');
       if (signIn) throw new HttpError(409, 'The sign-in window is already open.');
-      const { url } = await body<{ url?: string }>(req);
-      let site: string;
-      try {
-        site = parseSites(url ?? '')[0];
-      } catch (error) {
-        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      // `blank` opens the agent's browser with no site, for the user to go anywhere and sign in to anything.
+      const { url, blank } = await body<{ url?: string; blank?: boolean }>(req);
+      let site = '';
+      if (!blank) {
+        try {
+          site = parseSites(url ?? '')[0];
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        }
+        if (!site) throw new HttpError(400, 'Give the address of the site to sign in to.');
       }
-      if (!site) throw new HttpError(400, 'Give the address of the site to sign in to.');
       const window = await openSignIn(settings, site);
       signIn = window;
       // Closing Chrome by hand ends the sign-in: Chrome saves the login as it exits, and waiting tasks may start.

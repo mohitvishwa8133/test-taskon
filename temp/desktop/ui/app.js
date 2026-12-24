@@ -215,6 +215,8 @@ const latestStep = new Map();
 let runFilters = { task: '', status: '' };
 /** The built-in prompt, fetched when Settings opens. */
 let builtInPrompt = '';
+/** The assistant's chat: its messages, whether a reply is on its way, and the reply as it is written. */
+let chat = { id: null, chats: [], messages: [], busy: false, pending: null };
 
 function connect() {
   const events = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
@@ -224,6 +226,11 @@ function connect() {
     onState(previous);
   });
   events.addEventListener('step', event => onStep(JSON.parse(event.data)));
+  events.addEventListener('chat', event => {
+    chat = JSON.parse(event.data);
+    if (route.view === 'chat') renderChatLog();
+    else if (route.view === 'chatHistory') renderChatHistoryList();
+  });
   events.onerror = () => {
     $('#agent-status').innerHTML =
       '<strong>Not connected</strong>The dashboard app is not running. Start it again, then reload this page.';
@@ -288,6 +295,8 @@ function renderAttention() {
       ${
         a.kind === 'input'
           ? '<input id="attention-input" placeholder="Your answer" aria-label="Your answer" />'
+          : a.kind === 'approve'
+            ? '<p class="hint">This task asks you first. The agent waits up to 15 minutes; with no answer it does not do this.</p>'
           : MOBILE
             ? '<p class="hint">Tap Show browser, do the step there, tap Back to TaskON, then press Continue. The task waits up to 15 minutes.</p>'
             : '<p class="hint">Do it in the Chrome window the task opened, then press Continue. The task waits up to 15 minutes.</p>'
@@ -295,8 +304,8 @@ function renderAttention() {
     </div>
     <div class="attention-actions">
       ${MOBILE ? '<button class="btn" data-action="show-browser">Show browser</button>' : ''}
-      <button class="btn primary" data-action="attention-continue" data-id="${esc(a.id)}">Continue</button>
-      <button class="btn" data-action="attention-cancel" data-id="${esc(a.id)}">Cancel</button>
+      <button class="btn primary" data-action="attention-continue" data-id="${esc(a.id)}">${a.kind === 'approve' ? 'Allow' : 'Continue'}</button>
+      <button class="btn" data-action="attention-cancel" data-id="${esc(a.id)}">${a.kind === 'approve' ? 'Don’t allow' : 'Cancel'}</button>
     </div>
   </section>`;
 }
@@ -317,7 +326,7 @@ function renderStatus() {
   } else if (state.signIn) {
     el.innerHTML = MOBILE
       ? '<strong>Signing in</strong>Tasks wait until you tap Done in the browser.'
-      : '<strong>Sign-in window open</strong>Tasks wait until you finish signing in.';
+      : '<strong>Browser open</strong>Tasks wait until you close that Chrome window.';
   } else {
     const next = upcoming()[0];
     el.innerHTML = `<strong>Idle</strong>${next ? `Next: ${esc(next.name)} ${esc(fmtIn(next.nextRunAt))}` : 'No task scheduled'}`;
@@ -335,7 +344,9 @@ function upcoming() {
 function parseRoute() {
   const [view, id] = location.hash.replace(/^#\/?/, '').split('/');
   if (view === 'runs' && id) return { view: 'run', id };
-  if (['overview', 'tasks', 'runs', 'settings'].includes(view)) return { view };
+  if (view === 'chat' && id === 'history') return { view: 'chatHistory' };
+  if (view === 'chat' && id === 'prompt') return { view: 'chatPrompt' };
+  if (['overview', 'tasks', 'runs', 'chat', 'settings'].includes(view)) return { view };
   return { view: 'overview' };
 }
 
@@ -370,6 +381,201 @@ async function navigate() {
   } else if (route.view === 'settings') {
     $$('[data-nav]').forEach(a => a.classList.toggle('active', a.dataset.nav === 'settings'));
     await renderSettings();
+  } else if (route.view === 'chat') {
+    await renderChat();
+  } else if (route.view === 'chatHistory') {
+    await renderChatHistory();
+  } else if (route.view === 'chatPrompt') {
+    await renderChatPrompt();
+  }
+}
+
+// --- Assistant --------------------------------------------------------------------------------------------------
+
+const CHAT_STARTERS = [
+  'What tasks do I have, and when does each run next?',
+  'Why did my last run fail?',
+  'Create a task that checks a website every day at 9:00',
+  'What does the agent’s prompt tell it to do?',
+];
+
+/** The assistant's text: escaped, with **bold**, `code` and "- " lists shown as such. */
+function chatText(text) {
+  return esc(text)
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/^#{1,4}\s+(.+)$/gm, '<strong>$1</strong>')
+    .replace(/^\s*[-*]\s+/gm, '• ');
+}
+
+function chatMessageHtml(message) {
+  const actions = (message.actions ?? [])
+    .map(a =>
+      a.href
+        ? `<a class="chat-action" href="${esc(a.href)}">${esc(a.label)} ›</a>`
+        : `<span class="chat-action">${esc(a.label)}</span>`,
+    )
+    .join('');
+  return `<div class="chat-msg ${message.role}${message.error ? ' error' : ''}">
+    <div class="chat-bubble">${message.role === 'assistant' ? chatText(message.text) : esc(message.text)}</div>
+    ${actions ? `<div class="chat-actions">${actions}</div>` : ''}
+    <div class="chat-time">${message.error ? 'Could not answer · ' : ''}${fmtTime(message.at)}</div>
+  </div>`;
+}
+
+function renderChatLog() {
+  const log = $('#chat-log');
+  if (!log) return;
+  // The view follows the newest message unless the user scrolled up to read an earlier one.
+  const scroller = document.scrollingElement;
+  const atEnd = scroller.scrollHeight - scroller.scrollTop - window.innerHeight < 160;
+  if (!chat.messages.length && !chat.busy) {
+    const noModel = !state.settings.provider.model;
+    log.innerHTML = `<div class="chat-empty">
+      <strong>Ask TaskON anything, or tell it what to do</strong>
+      <p>It knows your tasks, their schedules, the task log, the agent’s prompt and your settings. It can add,
+      schedule, change, start and stop tasks for you.</p>
+      ${
+        noModel
+          ? '<p class="hint">Choose a model first in <a href="#/settings">Settings → Model</a>: the assistant uses the same one as your tasks.</p>'
+          : `<div class="chat-starters">${CHAT_STARTERS.map(
+              text => `<button type="button" class="btn small" data-action="chat-starter" data-id="${esc(text)}">${esc(text)}</button>`,
+            ).join('')}</div>`
+      }
+    </div>`;
+  } else {
+    const pending = chat.busy
+      ? `<div class="chat-msg assistant pending">
+          <div class="chat-bubble">${
+            chat.pending?.text ? chatText(chat.pending.text) : `<span class="chat-doing">${esc(chat.pending?.doing ?? 'Thinking')}…</span>`
+          }</div>
+        </div>`
+      : '';
+    log.innerHTML = chat.messages.map(chatMessageHtml).join('') + pending;
+  }
+  const send = $('#chat-send');
+  if (send) {
+    send.textContent = chat.busy ? 'Stop' : 'Send';
+    send.classList.toggle('primary', !chat.busy);
+    send.dataset.action = chat.busy ? 'chat-stop' : 'chat-send';
+  }
+  // New chat has nothing to do in a chat that is still empty.
+  const fresh = $('#page-actions [data-action="chat-new"]');
+  if (fresh) fresh.hidden = !chat.messages.length;
+  const history = $('#chat-history-link');
+  if (history) history.textContent = chat.chats.length ? `History (${chat.chats.length})` : 'History';
+  if (atEnd) scroller.scrollTop = scroller.scrollHeight;
+}
+
+async function renderChat() {
+  $$('[data-nav]').forEach(a => a.classList.toggle('active', a.dataset.nav === 'chat'));
+  setHeader(
+    'Assistant',
+    'Ask about your tasks and their results, or have it add, schedule and change them.',
+    '<a class="btn" href="#/chat/prompt">Prompt</a><a class="btn" id="chat-history-link" href="#/chat/history">History</a><button class="btn" data-action="chat-new" hidden>New chat</button>',
+  );
+  $('#view').innerHTML = `<div class="chat">
+    <div class="chat-log" id="chat-log" aria-live="polite"></div>
+    <form class="chat-compose" id="chat-form">
+      <textarea id="chat-input" rows="1" maxlength="8000" placeholder="Message TaskON…" aria-label="Message"></textarea>
+      <button type="submit" class="btn primary" id="chat-send" data-action="chat-send">Send</button>
+    </form>
+  </div>`;
+  renderChatLog();
+  try {
+    chat = await api('GET', '/chat');
+  } catch (error) {
+    toast(error.message, true);
+  }
+  if (route.view !== 'chat') return;
+  renderChatLog();
+  document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
+  if (!narrowScreen.matches) $('#chat-input')?.focus();
+}
+
+// The history: every earlier chat, newest first. A chat opens when chosen; each has its own Delete.
+function renderChatHistoryList() {
+  const el = $('#chat-history');
+  if (!el) return;
+  el.innerHTML = chat.chats.length
+    ? chat.chats
+        .map(
+          c => `<div class="chat-row${c.id === chat.id ? ' current' : ''}">
+            <button type="button" class="chat-row-main" data-action="chat-open" data-id="${esc(c.id)}">
+              <strong>${esc(c.title)}</strong>
+              <span class="cell-sub">${esc(fmtTime(c.updatedAt))} · ${c.count} message${c.count === 1 ? '' : 's'}${
+                c.id === chat.id ? ' · open now' : ''
+              }</span>
+            </button>
+            <button type="button" class="btn small ghost danger" data-action="chat-delete" data-id="${esc(c.id)}" aria-label="Delete the chat ${esc(c.title)}">Delete</button>
+          </div>`,
+        )
+        .join('')
+    : '<div class="empty"><strong>No chats yet</strong>Each conversation with the assistant is kept here.</div>';
+}
+
+async function renderChatHistory() {
+  $$('[data-nav]').forEach(a => a.classList.toggle('active', a.dataset.nav === 'chat'));
+  setHeader(
+    'Chat history',
+    'Your earlier conversations with the assistant. Open one to read it or go on with it.',
+    '<a class="btn" href="#/chat">Back to chat</a><button class="btn primary" data-action="chat-new">New chat</button>',
+  );
+  $('#view').innerHTML = '<div class="card"><div class="card-body flush" id="chat-history"></div></div>';
+  try {
+    chat = await api('GET', '/chat');
+  } catch (error) {
+    toast(error.message, true);
+  }
+  if (route.view === 'chatHistory') renderChatHistoryList();
+}
+
+// The assistant's own instructions, to read: they are fixed, and are not the browsing agent's prompt.
+async function renderChatPrompt() {
+  $$('[data-nav]').forEach(a => a.classList.toggle('active', a.dataset.nav === 'chat'));
+  setHeader(
+    'Assistant prompt',
+    'What the assistant is told with every message. It is fixed and cannot be edited here.',
+    '<a class="btn" href="#/chat">Back to chat</a>',
+  );
+  $('#view').innerHTML = '<div class="card"><div class="empty">Loading…</div></div>';
+  let prompt;
+  try {
+    prompt = await api('GET', '/chat/prompt');
+  } catch (error) {
+    return toast(error.message, true);
+  }
+  if (route.view !== 'chatPrompt') return;
+  $('#view').innerHTML = `
+    <div class="card"><div class="card-head"><h2>Instructions</h2><span class="meta">read-only</span></div><div class="card-body">
+      <p class="hint" style="margin-top:0">The rules come first and stay the same. The lines after them are written fresh for each
+      message: the time, your settings, your tasks and the latest runs. The browsing agent that does the tasks has
+      its own prompt, in <a href="#/settings">Settings → Agent prompt</a>.</p>
+      <textarea class="code" readonly rows="22" aria-label="The assistant's instructions">${esc(prompt.text)}</textarea>
+    </div></div>
+    <div class="card"><div class="card-head"><h2>What it can do</h2><span class="meta">${prompt.tools.length} tools</span></div><div class="card-body">
+      <ul class="tool-list">${prompt.tools
+        .map(t => `<li><code>${esc(t.name)}</code><span>${esc(t.description)}</span></li>`)
+        .join('')}</ul>
+    </div></div>`;
+}
+
+async function sendChat(text) {
+  const box = $('#chat-input');
+  const message = (text ?? box?.value ?? '').trim();
+  if (!message || chat.busy) return;
+  if (box && text === undefined) {
+    box.value = '';
+    box.style.height = '';
+  }
+  try {
+    chat = await api('POST', '/chat', { text: message });
+    renderChatLog();
+    document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
+  } catch (error) {
+    // The message was not taken: it goes back in the box.
+    if (box && text === undefined) box.value = message;
+    toast(error.message, true);
   }
 }
 
@@ -392,7 +598,7 @@ function renderOverview() {
   setHeader(
     'Overview',
     'Your tasks, what is coming up and what the agent did.',
-    '<button class="btn primary" data-action="new-task">+ New task</button>',
+    `${MOBILE ? '' : '<button class="btn" data-action="browser-open">Open browser</button>'}<button class="btn primary" data-action="new-task">+ New task</button>`,
   );
 
   const stats = `
@@ -489,7 +695,7 @@ function renderTasks() {
         return `<tr>
           <td><div class="cell-title">${esc(t.name)}</div>
             <div class="cell-sub">${esc(sitesLabel(t.urls))} · ${esc(t.instructions)}</div></td>
-          <td><div>${esc(scheduleText(t.schedule))}</div>
+          <td><div>${esc(scheduleText(t.schedule) + actsLabel(t))}</div>
             <div class="cell-sub">${t.enabled && t.nextRunAt ? `Next ${esc(fmtTime(t.nextRunAt))}` : t.enabled ? '' : 'Paused'}</div></td>
           <td>${
             last
@@ -525,7 +731,7 @@ function renderTaskCards(tasks, busy) {
       return `<details class="card task-card" data-fold="${esc(key)}" ${openSections.get(key) ? 'open' : ''}>
         <summary>
           <span class="task-card-title"><span class="cell-title">${esc(t.name)}</span>
-            <span class="cell-sub">${esc(scheduleText(t.schedule) + next)}</span></span>
+            <span class="cell-sub">${esc(scheduleText(t.schedule) + next + actsLabel(t))}</span></span>
           ${last ? badge(last.status) : ''}
           ${
             busy.has(t.id)
@@ -603,6 +809,23 @@ function sitesFromFile(text) {
   return [...new Set(found)];
 }
 
+const AUTONOMY_LABELS = { ask: 'Asks me first', normal: 'Normal', free: 'On its own' };
+const AUTONOMY_HINTS = {
+  ask: 'The browser is shown for this task, whatever the setting says, and each submit, send, delete and upload waits for you to press Allow. Nothing is sent without your OK.',
+  normal: 'The agent submits and sends by itself. When the browser is shown, a sign-in, a password or a “verify you are human” check waits for you; hidden, such a step fails.',
+  free: 'The agent does every step it can and never stops to ask you. A step only a person may do (a sign-in, a password, a “verify you are human” check) is left out and reported. It never pays.',
+};
+
+/** ' · Asks me first' or ' · On its own' after a task's schedule; nothing for the usual level. */
+function actsLabel(task) {
+  return task.autonomy && task.autonomy !== 'normal' ? ` · ${AUTONOMY_LABELS[task.autonomy]}` : '';
+}
+
+function showAutonomyHint() {
+  const form = $('#task-form');
+  $('#autonomy-hint').textContent = AUTONOMY_HINTS[form.autonomy.value] ?? '';
+}
+
 function openTaskDialog(task) {
   editingTask = task ?? null;
   const form = $('#task-form');
@@ -614,6 +837,8 @@ function openTaskDialog(task) {
   countSites();
   form.instructions.value = task?.instructions ?? '';
   form.enabled.checked = task?.enabled ?? true;
+  form.autonomy.value = task?.autonomy ?? 'normal';
+  showAutonomyHint();
   const s = task?.schedule ?? { type: 'manual' };
   form.scheduleType.value = s.type;
   form.onceAt.value = toLocalInput(s.type === 'once' ? s.at : null);
@@ -645,6 +870,7 @@ async function saveTask(event) {
     urls: form.urls.value,
     instructions: form.instructions.value,
     enabled: form.enabled.checked,
+    autonomy: form.autonomy.value,
     schedule,
   };
   const button = $('#task-save');
@@ -762,6 +988,43 @@ function stepHtml(step, index) {
     </div></li>`;
 }
 
+// The live view on the run page: a picture of the page the agent is on, taken again every second and a half while
+// the run goes on. The desktop only: on the phone, Show browser brings the browser itself to the front.
+function liveViewCard(run) {
+  if (MOBILE || run.status !== 'running') return '';
+  return `<div class="card" id="live-view"><div class="card-head"><h2>Live browser</h2>
+      <span class="meta">the whole page area of the agent’s browser, as it is now</span></div>
+    <div class="live-address" id="live-screen-url">Connecting…</div>
+    <div class="live-frame">
+      <img id="live-screen" class="live-screen" alt="The page the agent is on now" hidden />
+      <div class="empty" id="live-screen-empty">Waiting for the browser…</div>
+    </div>
+    <div class="card-body"><p class="hint" style="margin:0">Nothing is cut off: this is everything the browser shows, scaled to fit. Click the picture to see it at full size. It is a view only: to work in the browser yourself, use <strong>Open browser</strong> on the Overview when no task is running.</p></div>
+  </div>`;
+}
+
+let liveScreenBusy = false;
+async function refreshLiveScreen() {
+  const img = $('#live-screen');
+  if (!img || liveScreenBusy || route.view !== 'run' || openRun?.status !== 'running' || document.hidden) return;
+  liveScreenBusy = true;
+  try {
+    const shot = await api('GET', `/runs/${openRun.id}/screen`);
+    const empty = $('#live-screen-empty');
+    if (shot.image && $('#live-screen') === img) {
+      img.src = `data:image/jpeg;base64,${shot.image}`;
+      img.hidden = false;
+      if (empty) empty.hidden = true;
+      $('#live-screen-url').textContent = shot.url || shot.title || '';
+    }
+  } catch {
+    // The next turn tries again.
+  } finally {
+    liveScreenBusy = false;
+  }
+}
+setInterval(refreshLiveScreen, 1000);
+
 function renderRun() {
   const run = openRun;
   const live = run.status === 'running' || run.status === 'queued';
@@ -777,7 +1040,11 @@ function renderRun() {
   );
   const outcome = run.summary || run.reason;
   const tokens = run.usage ? `${(run.usage.input + run.usage.output).toLocaleString()}` : '—';
-  if (narrowScreen.matches) return renderRunNarrow(run, live, outcome, tokens);
+  if (narrowScreen.matches) {
+    renderRunNarrow(run, live, outcome, tokens);
+    $('#view').insertAdjacentHTML('afterbegin', liveViewCard(run));
+    return void refreshLiveScreen();
+  }
   $('#view').innerHTML = `
     <a class="back" href="#/runs">← Task log</a>
     <div class="card"><div class="card-body">
@@ -792,6 +1059,7 @@ function renderRun() {
         <div><dt>Ended</dt><dd>${esc(fmtTime(run.endedAt))}</dd></div>
       </dl>
     </div></div>
+    ${liveViewCard(run)}
     <section class="grid-2">
       <div class="card"><div class="card-head"><h2>What the agent did</h2>
         <span class="meta">${live ? 'Updating live' : `${run.steps.filter(s => s.kind === 'tool').length} actions`}</span></div>
@@ -814,6 +1082,7 @@ function renderRun() {
         </div></div>
       </div>
     </section>`;
+  void refreshLiveScreen();
 }
 
 /** A run on a phone: the summary first, then the steps, the facts and the task, each collapsible. */
@@ -1076,6 +1345,9 @@ async function renderSettings() {
         <label class="field"><span>Most steps per task</span><input name="turnCap" type="number" min="1" max="500" value="${s.turnCap}" /></label>
         <label class="field"><span>Runs to keep</span><input name="keepRuns" type="number" min="10" max="5000" value="${s.keepRuns}" /></label>
       </div>
+      <label class="field"><span>Pause before each action <em>seconds; 0 is no pause</em></span>
+        <input name="actionDelay" type="number" min="0" max="60" step="0.5" value="${s.actionDelay ?? 0}" />
+        <span class="hint">The agent waits this long before every click, typing, key press, scroll and page change. It makes tasks slower, gives pages time to settle and is lighter on the site. It does not hide that an agent is at work.</span></label>
       ${
         MOBILE
           ? ''
@@ -1085,7 +1357,7 @@ async function renderSettings() {
       <div class="field" style="margin-bottom:0"><span>Sign in</span>
         <p class="hint" style="margin:0 0 8px">${
           MOBILE
-            ? 'Opens the browser inside TaskON. Sign in as you always do, then tap Done. Every task uses that login from then on. Google does not allow signing in inside apps, so Google sign-in is not offered here; searches fall back to Bing when Google asks to verify.'
+            ? 'Opens the browser inside TaskON. Sign in as you always do, then tap Done. Every task uses that login from then on. Google sometimes refuses sign-ins made inside an app; searches fall back to Bing when Google asks to verify.'
             : 'Opens a normal Chrome window with the app’s own profile. Sign in as you always do, then close the window. Every task, in the background or not, uses that login from then on. Being signed in to Google also makes its “verify you are human” checks much rarer.'
         }</p>
         <div id="signin"></div>
@@ -1213,10 +1485,13 @@ function renderSignIn() {
       ? `<div class="notice">The browser is open. Sign in there, then tap <strong>Done</strong> at its top.
           <div class="row" style="margin-top:10px"><button type="button" class="btn small" data-action="show-browser">Show browser</button>
           <button type="button" class="btn small ghost" data-action="signin-close">Done</button></div></div>${list}`
-      : `<div class="row">
-          <input name="signinUrl" placeholder="Site to sign in to, e.g. linkedin.com/login" aria-label="Site to sign in to" />
-          <button type="button" class="btn small primary" data-action="signin-open">Open</button>
-        </div>${list}`;
+      : `<div class="row" style="flex-wrap:wrap">
+          <button type="button" class="btn small primary" data-action="signin-google">Sign in to Google</button>
+          <input name="signinUrl" placeholder="Or another site, e.g. linkedin.com/login" aria-label="Site to sign in to" />
+          <button type="button" class="btn small" data-action="signin-open">Open</button>
+        </div>
+        <p class="hint">Google sometimes refuses sign-ins made inside an app (“This browser or app may not be secure”).
+        If it does, that is Google’s rule and TaskON does not get around it; other sites sign in as usual.</p>${list}`;
     return;
   }
   el.innerHTML = state.signIn
@@ -1224,11 +1499,14 @@ function renderSignIn() {
         is what saves the login. Tasks wait until it is closed.
         <div class="row" style="margin-top:10px"><button type="button" class="btn small ghost danger" data-action="signin-close">Force it closed</button>
         <span class="hint" style="margin:0">only if the window is stuck; a login can be lost this way</span></div></div>${list}`
-    : `<div class="row">
-        <button type="button" class="btn small primary" data-action="signin-google">Sign in to Google</button>
-        <input name="signinUrl" placeholder="Or another site, e.g. linkedin.com/login" aria-label="Site to sign in to" />
+    : `<div class="row" style="flex-wrap:wrap">
+        <button type="button" class="btn small primary" data-action="browser-open">Open browser</button>
+        <button type="button" class="btn small" data-action="signin-google">Sign in to Google</button>
+        <input name="signinUrl" placeholder="Or a site, e.g. outlook.com" aria-label="Site to sign in to" />
         <button type="button" class="btn small" data-action="signin-open">Open</button>
-      </div>${list}`;
+      </div>
+      <p class="hint"><strong>Open browser</strong> opens the agent’s own Chrome with no site: go anywhere, sign in to
+      Outlook or anything else, then close the window. Tasks wait while it is open, and use those logins afterwards.</p>${list}`;
 }
 
 async function saveSettings() {
@@ -1242,6 +1520,7 @@ async function saveSettings() {
     headless: form.headless.checked,
     ...(form.chromePath ? { chromePath: form.chromePath.value } : {}),
     turnCap: Number(form.turnCap.value),
+    actionDelay: Number(form.actionDelay.value) || 0,
     keepRuns: Number(form.keepRuns.value),
   };
   if (form.customPrompt) payload.customPrompt = form.customPrompt.value;
@@ -1288,12 +1567,14 @@ async function act(action, id, el) {
       return;
     }
     case 'stop-task':
+      if (!confirm('Stop this task? The run in progress ends, and its sites still waiting are taken out of the queue.')) return;
       await api('POST', `/tasks/${id}/stop`);
       return toast('Stopping this task on every site…');
     case 'toggle-task':
       await api('PUT', `/tasks/${id}`, { enabled: el.checked });
       return toast(el.checked ? 'Task enabled' : 'Task paused');
     case 'stop-run':
+      if (!confirm('Stop this run? What it has done so far is kept in the log.')) return;
       await api('POST', `/runs/${id}/stop`);
       return toast('Stopping…');
     case 'delete-run':
@@ -1321,6 +1602,9 @@ async function act(action, id, el) {
       if (!confirm('Replace the text in the editor with the built-in prompt?')) return;
       $('#settings-form').customPrompt.value = builtInPrompt;
       return;
+    case 'browser-open':
+      await api('POST', '/signin', { blank: true });
+      return toast('The agent’s browser is open: use it as you like, then close it');
     case 'signin-open':
     case 'signin-google':
     case 'signin-again': {
@@ -1343,7 +1627,7 @@ async function act(action, id, el) {
         answer: action === 'attention-continue' ? 'continue' : 'cancel',
         ...(data !== undefined ? { data } : {}),
       });
-      return toast(action === 'attention-continue' ? 'The task goes on' : 'Step cancelled');
+      return toast(action === 'attention-continue' ? 'The task goes on' : 'Step not done');
     }
     case 'load-models':
       return loadModels();
@@ -1369,10 +1653,34 @@ async function act(action, id, el) {
       return loadModels();
     }
     case 'signin-close':
+      if (!MOBILE && !confirm('Force the sign-in window closed? The login may not be saved. Closing the Chrome window yourself is safer.')) return;
       await api('POST', '/signin/close');
       return toast('Login saved');
     case 'show-browser':
       return api('POST', '/browser/show');
+    case 'chat-send':
+      return sendChat();
+    case 'chat-starter':
+      return sendChat(id);
+    case 'chat-stop':
+      return api('POST', '/chat/stop');
+    case 'chat-new':
+      // The chat that was open stays in the history.
+      chat = await api('POST', '/chat/new');
+      if (route.view === 'chat') return renderChatLog();
+      location.hash = '#/chat';
+      return;
+    case 'chat-open':
+      chat = await api('POST', '/chat/open', { id });
+      location.hash = '#/chat';
+      return;
+    case 'chat-delete': {
+      const title = chat.chats.find(c => c.id === id)?.title ?? 'this chat';
+      if (!confirm(`Delete the chat “${title}”? This cannot be undone.`)) return;
+      chat = await api('DELETE', `/chat/${id}`);
+      toast('Chat deleted');
+      return renderChatHistoryList();
+    }
     case 'storage-pick': {
       const info = await api('POST', '/storage/pick');
       toast(`TaskON’s files are kept in ${info.name}`);
@@ -1382,6 +1690,8 @@ async function act(action, id, el) {
 }
 
 document.addEventListener('click', event => {
+  // The live picture grows to fill the window, and shrinks back, when clicked.
+  if (event.target.id === 'live-screen') return void event.target.classList.toggle('zoom');
   const close = event.target.closest('[data-close]');
   if (close) return close.closest('dialog').close();
   const button = event.target.closest('[data-action]');
@@ -1420,6 +1730,8 @@ document.addEventListener('change', event => {
     renderRuns();
   } else if (el.name === 'scheduleType') {
     showSchedulePart();
+  } else if (el.name === 'autonomy' && el.closest('#task-form')) {
+    showAutonomyHint();
   } else if (el.id === 'site-file' && el.files?.[0]) {
     // An imported list is added to the sites already in the box.
     void el.files[0].text().then(text => {
@@ -1451,6 +1763,12 @@ document.addEventListener('change', event => {
 // The model search narrows the list as the user types; the box keeps its focus and caret when the list is redrawn.
 document.addEventListener('input', event => {
   if (event.target.id === 'task-urls') return countSites();
+  if (event.target.id === 'chat-input') {
+    // The message box grows with what is typed, up to a few lines.
+    event.target.style.height = 'auto';
+    event.target.style.height = `${Math.min(event.target.scrollHeight, 160)}px`;
+    return;
+  }
   if (event.target.id !== 'picker-search') return;
   picker.search = event.target.value;
   const caret = event.target.selectionStart;
@@ -1462,6 +1780,11 @@ document.addEventListener('input', event => {
 
 // Enter or Space on a model in the list chooses it, as a click does.
 document.addEventListener('keydown', event => {
+  // Enter sends the message; Shift+Enter, and Enter on a phone's keyboard, starts a new line.
+  if (event.target.id === 'chat-input' && event.key === 'Enter' && !event.shiftKey && !event.isComposing && !narrowScreen.matches) {
+    event.preventDefault();
+    return void sendChat();
+  }
   const option = event.target.closest?.('[data-action="pick-model"]');
   if (option && (event.key === 'Enter' || event.key === ' ')) {
     event.preventDefault();
