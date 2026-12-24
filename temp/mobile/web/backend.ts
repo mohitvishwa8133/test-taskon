@@ -54,7 +54,11 @@ void call<{ kind?: string }>('storage.info')
   .catch(() => undefined);
 
 /** The site being signed in to in the app's browser, while the user does it. */
-let signIn: { url: string } | null = null;
+/** `free` is the browser opened to go anywhere (Open browser): no one site goes on the list of sign-ins. */
+let signIn: { url: string; free?: boolean } | null = null;
+
+/** Where Open browser starts: the app's browser has no address bar, so a search page leads everywhere. */
+const BROWSER_START = 'https://www.bing.com/';
 
 interface Attention extends AttentionRequest {
   id: string;
@@ -339,6 +343,12 @@ function tick(): void {
 /** The user tapped Done in the browser: the site goes on the list of sign-ins, and waiting tasks may start. */
 onEvent('signin.done', () => {
   if (!signIn) return;
+  if (signIn.free) {
+    signIn = null;
+    changed();
+    void processQueue();
+    return;
+  }
   let site = signIn.url;
   try {
     site = new URL(signIn.url).hostname.replace(/^(www|accounts|login)\./, '');
@@ -641,15 +651,19 @@ async function api(method: string, url: URL, body: Body): Promise<{ status: numb
     if (!id && method === 'POST') {
       if (active) throw new HttpError(409, 'A task is running. Sign in when it has finished.');
       if (signIn) throw new HttpError(409, 'The browser is already open for a sign-in.');
-      let site: string;
-      try {
-        site = parseSites(String(body.url ?? ''))[0];
-      } catch (error) {
-        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      // `blank` is Open browser: no site in mind, so it starts on a search page.
+      const free = body.blank === true;
+      let site = BROWSER_START;
+      if (!free) {
+        try {
+          site = parseSites(String(body.url ?? ''))[0];
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        }
+        if (!site) throw new HttpError(400, 'Give the address of the site to sign in to.');
       }
-      if (!site) throw new HttpError(400, 'Give the address of the site to sign in to.');
       await call('signin.open', { url: site });
-      signIn = { url: site };
+      signIn = { url: site, ...(free ? { free: true } : {}) };
       changed();
       return ok({ ok: true });
     }

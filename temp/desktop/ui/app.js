@@ -320,8 +320,10 @@ function renderStatus() {
   if (state.attention) {
     el.innerHTML = `<strong>Needs you</strong>${esc(state.attention.taskName)} is waiting for you.`;
   } else if (running) {
-    el.innerHTML = `<strong>Working</strong>${esc(running.taskName)}<br /><a href="#/runs/${esc(running.id)}">Watch live</a>${
-      MOBILE ? ' · <a href="#" data-action="show-browser">Show browser</a>' : ''
+    el.innerHTML = `<strong>Working</strong>${esc(running.taskName)}<br />${
+      MOBILE
+        ? `<a href="#" data-action="show-browser">Watch live</a> · <a href="#/runs/${esc(running.id)}">Steps</a>`
+        : `<a href="#/runs/${esc(running.id)}">Watch live</a>`
     }${state.queue.length ? ` · ${state.queue.length} waiting` : ''}`;
   } else if (state.signIn) {
     el.innerHTML = MOBILE
@@ -598,7 +600,7 @@ function renderOverview() {
   setHeader(
     'Overview',
     'Your tasks, what is coming up and what the agent did.',
-    `${MOBILE ? '' : '<button class="btn" data-action="browser-open">Open browser</button>'}<button class="btn primary" data-action="new-task">+ New task</button>`,
+    '<button class="btn" data-action="browser-open">Open browser</button><button class="btn primary" data-action="new-task">+ New task</button>',
   );
 
   const stats = `
@@ -624,7 +626,12 @@ function renderOverview() {
           }</div>
           <div class="item-title" id="live-step" style="margin-top:6px">${step ? liveLine(step) : '<span class="target">Starting…</span>'}</div>
           <div class="row" style="margin-top:14px">
-            <a class="btn small" href="#/runs/${esc(active.id)}">Watch live</a>
+            ${
+              MOBILE
+                ? `<button class="btn small primary" data-action="show-browser">Watch live</button>
+                   <a class="btn small" href="#/runs/${esc(active.id)}">Steps</a>`
+                : `<a class="btn small" href="#/runs/${esc(active.id)}">Watch live</a>`
+            }
             <button class="btn small danger" data-action="stop-run" data-id="${esc(active.id)}">Stop</button>
           </div>
         </div></div>`
@@ -1034,7 +1041,8 @@ function renderRun() {
     [runPlace(run), run.trigger === 'schedule' ? 'Scheduled run' : 'Run by hand', fmtTime(run.startedAt || run.queuedAt)]
       .filter(Boolean)
       .join(' · '),
-    `${live ? `<button class="btn danger" data-action="stop-run" data-id="${esc(run.id)}">Stop</button>` : ''}
+    `${MOBILE && run.status === 'running' ? '<button class="btn primary" data-action="show-browser">Watch live</button>' : ''}
+     ${live ? `<button class="btn danger" data-action="stop-run" data-id="${esc(run.id)}">Stop</button>` : ''}
      ${!live && taskExists ? `<button class="btn" data-action="run-task" data-id="${esc(run.taskId)}">Run again</button>` : ''}
      ${!live ? `<button class="btn ghost danger" data-action="delete-run" data-id="${esc(run.id)}">Delete</button>` : ''}`,
   );
@@ -1486,10 +1494,13 @@ function renderSignIn() {
           <div class="row" style="margin-top:10px"><button type="button" class="btn small" data-action="show-browser">Show browser</button>
           <button type="button" class="btn small ghost" data-action="signin-close">Done</button></div></div>${list}`
       : `<div class="row" style="flex-wrap:wrap">
-          <button type="button" class="btn small primary" data-action="signin-google">Sign in to Google</button>
-          <input name="signinUrl" placeholder="Or another site, e.g. linkedin.com/login" aria-label="Site to sign in to" />
+          <button type="button" class="btn small primary" data-action="browser-open">Open browser</button>
+          <button type="button" class="btn small" data-action="signin-google">Sign in to Google</button>
+          <input name="signinUrl" placeholder="Or a site, e.g. outlook.com" aria-label="Site to sign in to" />
           <button type="button" class="btn small" data-action="signin-open">Open</button>
         </div>
+        <p class="hint"><strong>Open browser</strong> opens the agent’s browser on a search page: go anywhere, sign in to
+        Outlook or anything else, then tap <strong>Done</strong> at the top. Tasks use those logins afterwards.</p>
         <p class="hint">Google sometimes refuses sign-ins made inside an app (“This browser or app may not be secure”).
         If it does, that is Google’s rule and TaskON does not get around it; other sites sign in as usual.</p>${list}`;
     return;
@@ -1604,7 +1615,11 @@ async function act(action, id, el) {
       return;
     case 'browser-open':
       await api('POST', '/signin', { blank: true });
-      return toast('The agent’s browser is open: use it as you like, then close it');
+      return toast(
+        MOBILE
+          ? 'Browse and sign in, then tap Done at the top'
+          : 'The agent’s browser is open: use it as you like, then close it',
+      );
     case 'signin-open':
     case 'signin-google':
     case 'signin-again': {
