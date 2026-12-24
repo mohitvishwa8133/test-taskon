@@ -1,0 +1,72 @@
+# Builds the TaskON Android app (temp/mobile) into an APK on GitHub's servers, so no Android tools are needed on a
+# computer. Run it from the Actions tab (TaskON APK → Run workflow), or push a change to the app; then download
+# "TaskON-apk" from the run's page and install TaskON.apk on the phone.
+#
+# Optional: a repository secret TASKON_DEBUG_KEYSTORE (a base64 debug keystore) signs every build with the same key, so
+# a new build installs over the old one and keeps the app's data. Without it, each build has a new key, and the old
+# app must be uninstalled first.
+name: TaskON APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'temp/mobile/**'
+      - 'temp/desktop/ui/**'
+      - 'temp/desktop/models.ts'
+      - 'src/**'
+      - '.github/workflows/taskon-apk.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: taskon-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+      TASKON_KEYSTORE: ${{ secrets.TASKON_DEBUG_KEYSTORE }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          check-latest: true
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+
+      # The app's web part: the agent engine and the shared dashboard page, into the app's assets.
+      - run: node temp/mobile/build-web.mjs
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Use the saved signing key
+        if: env.TASKON_KEYSTORE != ''
+        run: |
+          mkdir -p ~/.android
+          printf '%s' "$TASKON_KEYSTORE" | base64 -d > ~/.android/debug.keystore
+
+      - name: Build the APK
+        run: gradle -p temp/mobile/android assembleDebug --no-daemon --stacktrace
+
+      - run: cp temp/mobile/android/app/build/outputs/apk/debug/app-debug.apk TaskON.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TaskON-apk
+          path: TaskON.apk
+          if-no-files-found: error
+          retention-days: 30

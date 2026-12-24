@@ -4,6 +4,9 @@
 'use strict';
 
 const TOKEN = window.NB_TOKEN;
+/** The TaskON Android app runs this same page, with the tasks run by the phone's own browser. */
+const MOBILE = !!window.TASKON_MOBILE;
+const DEVICE = MOBILE ? 'this phone' : 'this computer';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const esc = value =>
@@ -273,10 +276,13 @@ function renderAttention() {
       ${
         a.kind === 'input'
           ? '<input id="attention-input" placeholder="Your answer" aria-label="Your answer" />'
-          : '<p class="hint">Do it in the Chrome window the task opened, then press Continue. The task waits up to 15 minutes.</p>'
+          : MOBILE
+            ? '<p class="hint">Tap Show browser, do the step there, tap Back to TaskON, then press Continue. The task waits up to 15 minutes.</p>'
+            : '<p class="hint">Do it in the Chrome window the task opened, then press Continue. The task waits up to 15 minutes.</p>'
       }
     </div>
     <div class="attention-actions">
+      ${MOBILE ? '<button class="btn" data-action="show-browser">Show browser</button>' : ''}
       <button class="btn primary" data-action="attention-continue" data-id="${esc(a.id)}">Continue</button>
       <button class="btn" data-action="attention-cancel" data-id="${esc(a.id)}">Cancel</button>
     </div>
@@ -294,10 +300,12 @@ function renderStatus() {
     el.innerHTML = `<strong>Needs you</strong>${esc(state.attention.taskName)} is waiting for you.`;
   } else if (running) {
     el.innerHTML = `<strong>Working</strong>${esc(running.taskName)}<br /><a href="#/runs/${esc(running.id)}">Watch live</a>${
-      state.queue.length ? ` · ${state.queue.length} waiting` : ''
-    }`;
+      MOBILE ? ' · <a href="#" data-action="show-browser">Show browser</a>' : ''
+    }${state.queue.length ? ` · ${state.queue.length} waiting` : ''}`;
   } else if (state.signIn) {
-    el.innerHTML = '<strong>Sign-in window open</strong>Tasks wait until you finish signing in.';
+    el.innerHTML = MOBILE
+      ? '<strong>Signing in</strong>Tasks wait until you tap Done in the browser.'
+      : '<strong>Sign-in window open</strong>Tasks wait until you finish signing in.';
   } else {
     const next = upcoming()[0];
     el.innerHTML = `<strong>Idle</strong>${next ? `Next: ${esc(next.name)} ${esc(fmtIn(next.nextRunAt))}` : 'No task scheduled'}`;
@@ -772,14 +780,17 @@ const PROVIDERS = [
 const LOCAL_KINDS = new Set(['openai-compatible', 'ollama', 'lmstudio']);
 
 /** Quick setup: a label, the provider kind and the server's usual address. */
-const LOCAL_PRESETS = [
-  ['OmniRoute', 'openai-compatible', 'http://localhost:20128/v1'],
-  ['Ollama', 'ollama', 'http://localhost:11434/v1'],
-  ['LM Studio', 'lmstudio', 'http://localhost:1234/v1'],
-];
+const LOCAL_PRESETS = MOBILE
+  ? // On the phone, localhost is the phone itself: the quick setup is OpenRouter, which needs only a key.
+    [['OpenRouter', 'openrouter', '']]
+  : [
+      ['OmniRoute', 'openai-compatible', 'http://localhost:20128/v1'],
+      ['Ollama', 'ollama', 'http://localhost:11434/v1'],
+      ['LM Studio', 'lmstudio', 'http://localhost:1234/v1'],
+    ];
 
 function basePlaceholder(kind) {
-  const preset = LOCAL_PRESETS.find(([, k]) => k === kind);
+  const preset = LOCAL_PRESETS.find(([, k]) => k === kind && LOCAL_KINDS.has(k));
   if (kind === 'openai-compatible') return 'http://localhost:20128/v1';
   if (preset) return preset[2];
   if (kind === 'bedrock') return 'The region, such as us-east-1';
@@ -917,7 +928,7 @@ async function renderSettings() {
   picker.models = [];
   setHeader(
     'Settings',
-    'The model, the agent’s prompt, the browser and your data. Kept on this computer only.',
+    `The model, the agent’s prompt, the browser and your data. Kept on ${DEVICE} only.`,
     '<button class="btn primary" data-action="save-settings">Save changes</button>',
   );
   try {
@@ -960,32 +971,43 @@ async function renderSettings() {
           <button type="button" class="btn" data-action="load-models">Load models</button>
           <button type="button" class="btn" data-action="test-model">Test</button>
         </div>
-        <p class="hint" id="model-status">The key is stored in this computer’s data folder and is only sent to the provider.</p>
+        <p class="hint" id="model-status">The key is stored in ${DEVICE}’s ${MOBILE ? 'app storage' : 'data folder'} and is only sent to the provider.</p>
         <div id="model-picker"></div>
       </div>
     </div></div>
 
     <div class="card"><div class="card-head"><h2>Browser</h2></div><div class="card-body">
       <label class="switch" style="margin-bottom:16px"><input type="checkbox" name="headless" ${s.headless ? 'checked' : ''} />
-        <span>Run tasks in the background, with no window</span></label>
-      <p class="hint" style="margin:-8px 0 16px">In the background nobody can step in: a task that meets a CAPTCHA or a sign-in stops there.
-        With a window, it waits for you: do the step in Chrome and press Continue in the dashboard.</p>
+        <span>${MOBILE ? 'Keep the browser hidden while tasks run' : 'Run tasks in the background, with no window'}</span></label>
+      <p class="hint" style="margin:-8px 0 16px">${
+        MOBILE
+          ? 'Hidden, nobody can step in: a task that meets a CAPTCHA or a sign-in stops there. Shown, it waits for you: do the step in the browser and press Continue. Keep TaskON open while a task runs.'
+          : 'In the background nobody can step in: a task that meets a CAPTCHA or a sign-in stops there. With a window, it waits for you: do the step in Chrome and press Continue in the dashboard.'
+      }</p>
       <div class="form-row">
         <label class="field"><span>Most steps per task</span><input name="turnCap" type="number" min="1" max="500" value="${s.turnCap}" /></label>
         <label class="field"><span>Runs to keep</span><input name="keepRuns" type="number" min="10" max="5000" value="${s.keepRuns}" /></label>
       </div>
-      <label class="field"><span>Chrome or Edge <em>optional</em></span>
-        <input name="chromePath" value="${esc(s.chromePath)}" placeholder="Found on its own when empty" /></label>
+      ${
+        MOBILE
+          ? ''
+          : `<label class="field"><span>Chrome or Edge <em>optional</em></span>
+        <input name="chromePath" value="${esc(s.chromePath)}" placeholder="Found on its own when empty" /></label>`
+      }
       <div class="field" style="margin-bottom:0"><span>Sign in</span>
-        <p class="hint" style="margin:0 0 8px">Opens a normal Chrome window with the app’s own profile. Sign in as you always do, then
-          close the window. Every task, in the background or not, uses that login from then on. Being signed in to Google
-          also makes its “verify you are human” checks much rarer.</p>
+        <p class="hint" style="margin:0 0 8px">${
+          MOBILE
+            ? 'Opens the browser inside TaskON. Sign in as you always do, then tap Done. Every task uses that login from then on. Google does not allow signing in inside apps, so Google sign-in is not offered here; searches fall back to Bing when Google asks to verify.'
+            : 'Opens a normal Chrome window with the app’s own profile. Sign in as you always do, then close the window. Every task, in the background or not, uses that login from then on. Being signed in to Google also makes its “verify you are human” checks much rarer.'
+        }</p>
         <div id="signin"></div>
       </div>
     </div></div>
 
     <div class="card"><div class="card-head"><h2>Data</h2></div><div class="card-body">
-      <p class="hint" style="margin-top:0">Tasks, run logs, settings and the browser’s logins are kept in the app’s data folder (temp/data).</p>
+      <p class="hint" style="margin-top:0">Tasks, run logs, settings and the browser’s logins are kept ${
+        MOBILE ? 'in the app’s storage on this phone. Uninstalling TaskON deletes them.' : 'in the app’s data folder (temp/data).'
+      }</p>
       <button type="button" class="btn danger" data-action="clear-runs">Clear the task log</button>
     </div></div>
 
@@ -1043,6 +1065,17 @@ function renderSignIn() {
         )
         .join('')}</ul>`
     : '';
+  if (MOBILE) {
+    el.innerHTML = state.signIn
+      ? `<div class="notice">The browser is open. Sign in there, then tap <strong>Done</strong> at its top.
+          <div class="row" style="margin-top:10px"><button type="button" class="btn small" data-action="show-browser">Show browser</button>
+          <button type="button" class="btn small ghost" data-action="signin-close">Done</button></div></div>${list}`
+      : `<div class="row">
+          <input name="signinUrl" placeholder="Site to sign in to, e.g. linkedin.com/login" aria-label="Site to sign in to" />
+          <button type="button" class="btn small primary" data-action="signin-open">Open</button>
+        </div>${list}`;
+    return;
+  }
   el.innerHTML = state.signIn
     ? `<div class="notice">A Chrome window is open. Sign in there, then <strong>close that Chrome window</strong>: closing it
         is what saves the login. Tasks wait until it is closed.
@@ -1064,7 +1097,7 @@ async function saveSettings() {
     instructions: form.instructions.value,
     promptMode: form.promptMode.value,
     headless: form.headless.checked,
-    chromePath: form.chromePath.value,
+    ...(form.chromePath ? { chromePath: form.chromePath.value } : {}),
     turnCap: Number(form.turnCap.value),
     keepRuns: Number(form.keepRuns.value),
   };
@@ -1158,7 +1191,7 @@ async function act(action, id, el) {
             : $('#settings-form').signinUrl.value.trim();
       if (!url) return toast('Type the address of the site to sign in to.', true);
       await api('POST', '/signin', { url });
-      return toast('Chrome window opened: sign in, then close it');
+      return toast(MOBILE ? 'Sign in, then tap Done at the top' : 'Chrome window opened: sign in, then close it');
     }
     case 'attention-continue':
     case 'attention-cancel': {
@@ -1195,6 +1228,8 @@ async function act(action, id, el) {
     case 'signin-close':
       await api('POST', '/signin/close');
       return toast('Login saved');
+    case 'show-browser':
+      return api('POST', '/browser/show');
   }
 }
 

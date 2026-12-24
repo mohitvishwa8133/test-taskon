@@ -16,3 +16,12 @@ coverage
 fixtures/.results
 # Desktop dashboard: local data (settings with API key, tasks, run logs, Chrome sign-in profile)
 temp/data/
+# TaskON mobile: the local Android build toolchain and Gradle/Android build output
+temp/android-toolchain/
+temp/mobile/android/.gradle/
+temp/mobile/android/app/build/
+temp/mobile/android/build/
+temp/mobile/android/local.properties
+temp/mobile/android/app/src/main/assets/www/
+*.apk
+*.keystore

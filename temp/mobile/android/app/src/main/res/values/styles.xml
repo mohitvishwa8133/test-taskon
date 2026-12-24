@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#0073DC</item>
+        <item name="android:colorPrimaryDark">#005FB8</item>
+        <item name="android:colorAccent">#19C2FF</item>
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+    <color name="taskon_blue">#0073DC</color>
+</resources>
