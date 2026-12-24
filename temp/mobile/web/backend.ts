@@ -516,6 +516,20 @@ async function api(method: string, url: URL, body: Body): Promise<{ status: numb
     return ok({ ok: true });
   }
 
+  // Where the files are kept: the app's private storage, or a folder chosen with Android's folder picker.
+  if (what === 'storage') {
+    if (!id && method === 'GET') return ok(await call('storage.info'));
+    if (id === 'pick' || id === 'reset') {
+      if (method !== 'POST') throw new HttpError(405, 'Use POST.');
+      if (active || queue.length) throw new HttpError(409, 'A task is running or waiting. Change the folder when none is.');
+      const info = await call(id === 'pick' ? 'storage.pick' : 'storage.reset');
+      // Every file the page keeps in memory is written again, so the new place has the latest of each.
+      saveSettings(settings);
+      saveTasks(tasks);
+      return ok(info);
+    }
+  }
+
   if (what === 'signin') {
     if (!id && method === 'POST') {
       if (active) throw new HttpError(409, 'A task is running. Sign in when it has finished.');

@@ -65,7 +65,8 @@ import java.util.concurrent.Executors;
  *
  * The page's engine (engine.js) runs the agent. It reaches this activity through two bridges:
  * - TaskOnNative (a web message listener): tab requests, and each tab's DevTools connection (see DevTools.java);
- * - TaskOnFiles (a JavaScript interface): synchronous reads and writes in the app's private storage.
+ * - TaskOnFiles (a JavaScript interface, FileStore.java): synchronous reads and writes, in the app's private storage
+ *   or a folder the user chose in Settings.
  * Both are given only to the dashboard page's own origin.
  */
 public class MainActivity extends Activity {
@@ -75,6 +76,9 @@ public class MainActivity extends Activity {
     private static final String HOME = ORIGIN + "/index.html";
     private static final String MARKER = "data:text/html;charset=utf-8,%3Ctitle%3Etaskon-tab-";
     private static final int PICK_FILE = 42;
+    private static final int PICK_FOLDER = 43;
+    private static final String PREFS = "taskon";
+    private static final String PREF_FOLDER = "folder";
     private static final String BAR_BACK = "Back to TaskON";
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -90,6 +94,9 @@ public class MainActivity extends Activity {
     private FrameLayout tabArea;
     private JavaScriptReplyProxy proxy;
     private ValueCallback<Uri[]> fileCallback;
+    private FileStore store;
+    /** Settings is waiting for the folder picker. */
+    private Reply pendingFolder;
 
     /** The tabs, touched on the main thread only. */
     private final Map<Integer, Tab> tabs = new LinkedHashMap<>();
@@ -236,7 +243,18 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Update Android System WebView from the Play Store: TaskON needs a newer one.",
                     Toast.LENGTH_LONG).show();
         }
-        ui.addJavascriptInterface(new FileStore(new File(getFilesDir(), "taskon")), "TaskOnFiles");
+        store = new FileStore(new File(getFilesDir(), "taskon"));
+        // The folder chosen in Settings, if it can still be written to; otherwise the app's private storage.
+        String folder = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_FOLDER, null);
+        if (folder != null) {
+            try {
+                store.openFolder(this, Uri.parse(folder));
+            } catch (Exception e) {
+                Log.w(TAG, "The chosen folder cannot be used any more", e);
+                Toast.makeText(this, "TaskON cannot reach its folder any more; it uses its own storage.", Toast.LENGTH_LONG).show();
+            }
+        }
+        ui.addJavascriptInterface(store, "TaskOnFiles");
         ui.loadUrl(HOME);
     }
 
@@ -425,6 +443,46 @@ public class MainActivity extends Activity {
                 });
                 return;
             }
+            case "storage.info":
+                reply.ok(store.info());
+                return;
+            case "storage.pick": {
+                if (pendingFolder != null) {
+                    reply.fail("The folder picker is already open.");
+                    return;
+                }
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                pendingFolder = reply;
+                try {
+                    startActivityForResult(pick, PICK_FOLDER);
+                } catch (ActivityNotFoundException e) {
+                    pendingFolder = null;
+                    reply.fail("This phone has no folder picker.");
+                }
+                return;
+            }
+            case "storage.reset":
+                io.execute(() -> {
+                    try {
+                        store.usePrivate();
+                        String old = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_FOLDER, null);
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove(PREF_FOLDER).apply();
+                        if (old != null) {
+                            try {
+                                getContentResolver().releasePersistableUriPermission(Uri.parse(old),
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        JSONObject info = store.info();
+                        main.post(() -> reply.ok(info));
+                    } catch (Exception e) {
+                        main.post(() -> reply.fail(e.getMessage() == null ? e.toString() : e.getMessage()));
+                    }
+                });
+                return;
             case "signin.close":
                 finishSignIn();
                 reply.ok(JSONObject.NULL);
@@ -810,6 +868,32 @@ public class MainActivity extends Activity {
         if (requestCode == PICK_FILE && fileCallback != null) {
             fileCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
             fileCallback = null;
+        } else if (requestCode == PICK_FOLDER && pendingFolder != null) {
+            Reply reply = pendingFolder;
+            pendingFolder = null;
+            Uri tree = data == null ? null : data.getData();
+            if (resultCode != RESULT_OK || tree == null) {
+                reply.fail("No folder was chosen.");
+                return;
+            }
+            try {
+                getContentResolver().takePersistableUriPermission(tree,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (Exception e) {
+                reply.fail("Android did not let TaskON keep using that folder. Choose another one.");
+                return;
+            }
+            // The files are copied into the folder, then every save goes there.
+            io.execute(() -> {
+                try {
+                    store.useFolder(this, tree);
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_FOLDER, tree.toString()).apply();
+                    JSONObject info = store.info();
+                    main.post(() -> reply.ok(info));
+                } catch (Exception e) {
+                    main.post(() -> reply.fail(e.getMessage() == null ? e.toString() : e.getMessage()));
+                }
+            });
         }
     }
 
@@ -833,74 +917,5 @@ public class MainActivity extends Activity {
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    // --- Files ---------------------------------------------------------------------------------------------------
-
-    /** Settings, tasks and run logs, in the app's private storage. Names are relative paths such as runs/x.json. */
-    static final class FileStore {
-        private final File root;
-
-        FileStore(File root) {
-            this.root = root;
-            //noinspection ResultOfMethodCallIgnored
-            root.mkdirs();
-        }
-
-        private File file(String name) {
-            if (name == null || !name.matches("[A-Za-z0-9_./-]+") || name.contains("..") || name.startsWith("/")) {
-                throw new IllegalArgumentException("Not a file name: " + name);
-            }
-            return new File(root, name);
-        }
-
-        @JavascriptInterface
-        public String read(String name) {
-            try {
-                File file = file(name);
-                if (!file.isFile()) return null;
-                return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
-            } catch (Exception e) {
-                return null;
-            }
-        }
-
-        /** Written to a temporary file first, so a crash mid-write never leaves half a file. */
-        @JavascriptInterface
-        public boolean write(String name, String text) {
-            try {
-                File file = file(name);
-                File dir = file.getParentFile();
-                if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return false;
-                File tmp = new File(file.getPath() + ".tmp");
-                Files.write(tmp.toPath(), text.getBytes(StandardCharsets.UTF_8));
-                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                return true;
-            } catch (Exception e) {
-                Log.w(TAG, "Could not save " + name, e);
-                return false;
-            }
-        }
-
-        @JavascriptInterface
-        public boolean remove(String name) {
-            try {
-                File file = file(name);
-                return !file.exists() || file.delete();
-            } catch (Exception e) {
-                return false;
-            }
-        }
-
-        @JavascriptInterface
-        public String list(String dir) {
-            JSONArray names = new JSONArray();
-            try {
-                File[] children = file(dir).listFiles();
-                if (children != null) for (File child : children) if (child.isFile()) names.put(child.getName());
-            } catch (Exception ignored) {
-            }
-            return names.toString();
-        }
     }
 }

@@ -1092,9 +1092,11 @@ async function renderSettings() {
     </div></div>
 
     <div class="card"><div class="card-head"><h2>Data</h2></div><div class="card-body">
-      <p class="hint" style="margin-top:0">Tasks, run logs, settings and the browser’s logins are kept ${
-        MOBILE ? 'in the app’s storage on this phone. Uninstalling TaskON deletes them.' : 'in the app’s data folder (temp/data).'
-      }</p>
+      ${
+        MOBILE
+          ? '<div id="storage-box" style="margin-bottom:14px"><p class="hint" style="margin-top:0">Checking where files are kept…</p></div>'
+          : '<p class="hint" style="margin-top:0">Tasks, run logs, settings and the browser’s logins are kept in the app’s data folder (temp/data).</p>'
+      }
       <button type="button" class="btn danger" data-action="clear-runs">Clear the task log</button>
     </div></div>
 
@@ -1116,6 +1118,33 @@ Always use these details when a form asks for them. Never accept marketing email
   </form>`;
   renderPromptPart(s.promptMode, s.customPrompt);
   renderSignIn();
+  if (MOBILE) void renderStorage();
+}
+
+/** The phone app: where tasks, run logs and settings are kept, and the folder picker. */
+async function renderStorage() {
+  const box = $('#storage-box');
+  if (!box) return;
+  let info;
+  try {
+    info = await api('GET', '/storage');
+  } catch (error) {
+    box.innerHTML = `<p class="hint" style="margin-top:0">${esc(error.message)}</p>`;
+    return;
+  }
+  const inFolder = info.kind === 'folder';
+  box.innerHTML = `
+    <div class="field" style="margin-bottom:8px"><span>Where files are kept</span>
+      <div class="summary"><strong>${esc(info.name)}</strong></div></div>
+    <p class="hint" style="margin:0 0 10px">${
+      inFolder
+        ? 'Tasks, run logs and settings are saved in this folder as JSON files, so you can see and back them up. Your API key stays in TaskON’s private storage.'
+        : 'Tasks, run logs and settings are kept inside TaskON; uninstalling the app deletes them. Choose a folder on the phone to keep them there instead.'
+    } The browser’s logins and cache always stay inside the app.</p>
+    <div class="row">
+      <button type="button" class="btn small primary" data-action="storage-pick">${inFolder ? 'Choose another folder…' : 'Choose a folder…'}</button>
+      ${inFolder ? '<button type="button" class="btn small" data-action="storage-reset">Use TaskON’s own storage</button>' : ''}
+    </div>`;
 }
 
 function renderPromptPart(mode, customText) {
@@ -1317,6 +1346,17 @@ async function act(action, id, el) {
       return toast('Login saved');
     case 'show-browser':
       return api('POST', '/browser/show');
+    case 'storage-pick': {
+      const info = await api('POST', '/storage/pick');
+      toast(`Files are now kept in ${info.name}`);
+      return renderStorage();
+    }
+    case 'storage-reset': {
+      if (!confirm('Keep the files in TaskON’s own storage again? They are copied back; the folder keeps its copy.')) return;
+      await api('POST', '/storage/reset');
+      toast('Files are kept in TaskON’s own storage');
+      return renderStorage();
+    }
   }
 }
 
