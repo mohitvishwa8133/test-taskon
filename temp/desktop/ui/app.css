@@ -1373,8 +1373,15 @@ a.chat-action:hover {
 }
 
 @media (max-width: 720px) {
+  /* minmax(0, ...): the column is the screen's width whatever is inside it. With a plain 1fr, the menu's links,
+     which do not wrap, made the whole page wider than the screen. */
   .shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sidebar,
+  .nav {
+    min-width: 0;
+    max-width: 100%;
   }
   /* Phones (and the TaskON Android app): the sidebar becomes a compact bar at the top. */
   .sidebar {
@@ -1409,10 +1416,20 @@ a.chat-action:hover {
     flex-direction: row;
     overflow-x: auto;
   }
+  /* Every section fits across the screen: each link takes an equal share, with its icon above its name. */
   .nav a {
-    padding: 7px 9px;
+    flex: 1 1 0;
+    min-width: 0;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    padding: 6px 2px;
     white-space: nowrap;
-    font-size: 14px;
+    font-size: 11.5px;
+    text-align: center;
+  }
+  .card-head {
+    flex-wrap: wrap;
   }
   .topbar {
     flex-wrap: wrap;

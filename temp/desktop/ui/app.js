@@ -1499,8 +1499,10 @@ function renderSignIn() {
           <input name="signinUrl" placeholder="Or a site, e.g. outlook.com" aria-label="Site to sign in to" />
           <button type="button" class="btn small" data-action="signin-open">Open</button>
         </div>
-        <p class="hint"><strong>Open browser</strong> opens the agent’s browser on a search page: go anywhere, sign in to
-        Outlook or anything else, then tap <strong>Done</strong> at the top. Tasks use those logins afterwards.</p>
+        <p class="hint"><strong>Open browser</strong> brings the agent’s browser up on top of TaskON, inside the app. It
+        does not go to any site by itself and never leaves TaskON: type an address in the box at its top, sign in to
+        Outlook or anything else, then tap <strong>Done</strong> to come back. Tasks use those logins afterwards. While
+        a task is running, it shows the page the task is on.</p>
         <p class="hint">Google sometimes refuses sign-ins made inside an app (“This browser or app may not be secure”).
         If it does, that is Google’s rule and TaskON does not get around it; other sites sign in as usual.</p>${list}`;
     return;
@@ -1613,13 +1615,16 @@ async function act(action, id, el) {
       if (!confirm('Replace the text in the editor with the built-in prompt?')) return;
       $('#settings-form').customPrompt.value = builtInPrompt;
       return;
-    case 'browser-open':
-      await api('POST', '/signin', { blank: true });
+    case 'browser-open': {
+      const opened = await api('POST', '/signin', { blank: true });
+      // On the phone, while a task runs, the browser just comes to the front on the task's page.
+      if (opened.shown === 'task') return;
       return toast(
         MOBILE
-          ? 'Browse and sign in, then tap Done at the top'
+          ? 'Type an address at the top, then tap Done when finished'
           : 'The agent’s browser is open: use it as you like, then close it',
       );
+    }
     case 'signin-open':
     case 'signin-google':
     case 'signin-again': {

@@ -9,12 +9,16 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -27,6 +31,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -91,6 +96,8 @@ public class MainActivity extends Activity {
     private LinearLayout panel;
     private TextView barText;
     private Button barButton;
+    /** Where the user types an address, shown only while the browser is theirs (Open browser, or a sign-in). */
+    private EditText address;
     private FrameLayout tabArea;
     private JavaScriptReplyProxy proxy;
     private ValueCallback<Uri[]> fileCallback;
@@ -176,9 +183,44 @@ public class MainActivity extends Activity {
         bar.addView(barButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        address = new EditText(this);
+        address.setSingleLine(true);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setImeOptions(EditorInfo.IME_ACTION_GO);
+        address.setHint("Type a website address or a search, then tap Go");
+        address.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        address.setSelectAllOnFocus(true);
+        address.setVisibility(View.GONE);
+        address.setOnEditorActionListener((v, actionId, event) -> {
+            goTo(address.getText().toString());
+            return true;
+        });
+        box.addView(address, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         tabArea = new FrameLayout(this);
         box.addView(tabArea, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         return box;
+    }
+
+    /** The address box's Go: what was typed is opened in the user's tab; words that are no address are searched. */
+    private void goTo(String typed) {
+        String text = typed == null ? "" : typed.trim();
+        Tab tab = signInTab == null ? null : tabs.get(signInTab);
+        if (text.isEmpty() || tab == null) return;
+        String url;
+        if (text.startsWith("http://") || text.startsWith("https://")) url = text;
+        else if (text.contains(" ") || !text.contains(".")) url = "https://www.bing.com/search?q=" + Uri.encode(text);
+        else url = "https://" + text;
+        hideKeyboard();
+        tab.loading = true;
+        tab.view.loadUrl(url);
+    }
+
+    private void hideKeyboard() {
+        address.clearFocus();
+        InputMethodManager keyboard = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (keyboard != null) keyboard.hideSoftInputFromWindow(address.getWindowToken(), 0);
     }
 
     private void setUpDashboard() {
@@ -425,14 +467,19 @@ public class MainActivity extends Activity {
                 reply.ok(JSONObject.NULL);
                 return;
             case "signin.open": {
-                String url = request.getString("url");
+                // With no address the browser opens on an empty page and goes nowhere by itself: the user types
+                // where to go in the address box.
+                String url = request.optString("url", "");
                 openTab(url, null, new Reply() {
                     @Override
                     public void ok(Object value) {
                         signInTab = ((JSONObject) value).optInt("tabId");
-                        barText.setText("Sign in, then tap Done");
+                        barText.setText(url.isEmpty() ? "Your browser: go anywhere, then tap Done" : "Sign in, then tap Done");
                         barButton.setText("Done");
+                        address.setText(url);
+                        address.setVisibility(View.VISIBLE);
                         showPanel();
+                        if (url.isEmpty()) address.requestFocus();
                         reply.ok(JSONObject.NULL);
                     }
 
@@ -569,6 +616,11 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
                 tab.loading = true;
+                // The address box follows the user's tab as they go from page to page.
+                if (signInTab != null && signInTab == tab.id && url != null && url.startsWith("http")
+                        && !address.hasFocus()) {
+                    address.setText(url);
+                }
             }
 
             @Override
@@ -846,6 +898,9 @@ public class MainActivity extends Activity {
         closeTab(tabId);
         barButton.setText(BAR_BACK);
         barText.setText("TaskON browser");
+        hideKeyboard();
+        address.setVisibility(View.GONE);
+        address.setText("");
         hidePanel();
         event("signin.done", new JSONObject());
     }

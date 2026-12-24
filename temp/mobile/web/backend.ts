@@ -57,9 +57,6 @@ void call<{ kind?: string }>('storage.info')
 /** `free` is the browser opened to go anywhere (Open browser): no one site goes on the list of sign-ins. */
 let signIn: { url: string; free?: boolean } | null = null;
 
-/** Where Open browser starts: the app's browser has no address bar, so a search page leads everywhere. */
-const BROWSER_START = 'https://www.bing.com/';
-
 interface Attention extends AttentionRequest {
   id: string;
   runId: string;
@@ -649,11 +646,16 @@ async function api(method: string, url: URL, body: Body): Promise<{ status: numb
 
   if (what === 'signin') {
     if (!id && method === 'POST') {
+      // `blank` is Open browser: the app's browser comes up on top of TaskON and goes nowhere by itself. While a task
+      // runs or a sign-in is open, it shows that page as it is; otherwise an empty page, with the address box.
+      const free = body.blank === true;
+      if (free && (active || signIn)) {
+        await browserScreen.show(active ? 'TaskON is working here' : undefined);
+        return ok({ ok: true, shown: active ? 'task' : 'signin' });
+      }
       if (active) throw new HttpError(409, 'A task is running. Sign in when it has finished.');
       if (signIn) throw new HttpError(409, 'The browser is already open for a sign-in.');
-      // `blank` is Open browser: no site in mind, so it starts on a search page.
-      const free = body.blank === true;
-      let site = BROWSER_START;
+      let site = '';
       if (!free) {
         try {
           site = parseSites(String(body.url ?? ''))[0];
