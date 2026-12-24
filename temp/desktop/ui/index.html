@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TaskON</title>
+    <link rel="icon" href="/brand/logo-horizontal.png" />
+    <link rel="stylesheet" href="/app.css" />
+    <script>
+      window.NB_TOKEN = '__NB_TOKEN__';
+    </script>
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <a class="brand" href="#/overview" aria-label="TaskON dashboard">
+          <span class="brand-mark">Task<span>ON</span></span>
+        </a>
+        <nav class="nav" aria-label="Sections">
+          <a href="#/overview" data-nav="overview">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4zm0 7h6v-5H4zm10 0h6v-9h-6zm0-16v5h6V4z" /></svg>
+            Overview
+          </a>
+          <a href="#/tasks" data-nav="tasks">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M9 6h11M9 12h11M9 18h11M4.5 6l.9.9L7 5.3M4.5 12l.9.9L7 11.3M4.5 18l.9.9L7 17.3" />
+            </svg>
+            Tasks
+          </a>
+          <a href="#/runs" data-nav="runs">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z" /></svg>
+            Task log
+          </a>
+          <a href="#/settings" data-nav="settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm7.4-3a7.4 7.4 0 0 0-.1-1.3l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-2.2-1.3L14.4 3h-4l-.4 2.4a7.4 7.4 0 0 0-2.2 1.3l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2.6l-2 1.6 2 3.4 2.4-1a7.4 7.4 0 0 0 2.2 1.3l.4 2.4h4l.4-2.4a7.4 7.4 0 0 0 2.2-1.3l2.4 1 2-3.4-2-1.6c.1-.4.1-.9.1-1.3z"
+              />
+            </svg>
+            Settings
+          </a>
+        </nav>
+        <div class="agent-status" id="agent-status" aria-live="polite"></div>
+      </aside>
+      <main class="main">
+        <header class="topbar">
+          <div>
+            <h1 id="page-title">Overview</h1>
+            <p class="subtitle" id="page-subtitle"></p>
+          </div>
+          <div class="topbar-actions" id="page-actions"></div>
+        </header>
+        <div class="attention-slot" id="attention" aria-live="assertive"></div>
+        <div class="content" id="view"></div>
+      </main>
+    </div>
+
+    <dialog id="task-dialog" class="dialog" aria-labelledby="task-dialog-title">
+      <form id="task-form" method="dialog" novalidate>
+        <header class="dialog-head">
+          <h2 id="task-dialog-title">New task</h2>
+          <button type="button" class="icon-btn" data-close aria-label="Close">×</button>
+        </header>
+        <div class="dialog-body">
+          <label class="field">
+            <span>Name</span>
+            <input name="name" required maxlength="120" placeholder="Weekly timesheet" />
+          </label>
+          <div class="field">
+            <label for="task-urls">Websites <em>one per line; the task runs on each, one after another</em></label>
+            <textarea
+              id="task-urls"
+              name="urls"
+              rows="5"
+              spellcheck="false"
+              placeholder="https://example.com/contact&#10;another-site.com&#10;https://third-site.org/signup"
+            ></textarea>
+            <div class="row">
+              <span class="hint" id="site-count" style="margin:0">No site: the agent starts on a blank page.</span>
+              <label class="btn small" style="margin-left:auto">
+                Import a list…
+                <input type="file" id="site-file" accept=".txt,.csv,text/plain,text/csv" hidden />
+              </label>
+            </div>
+          </div>
+          <label class="field">
+            <span>What should the agent do?</span>
+            <textarea
+              name="instructions"
+              rows="6"
+              required
+              placeholder="Fill in the contact form with my details, write that I would like a quote for 20 units, and submit it."
+            ></textarea>
+          </label>
+          <fieldset class="field">
+            <legend>Schedule</legend>
+            <div class="segmented" role="radiogroup">
+              <label><input type="radio" name="scheduleType" value="manual" checked /> Manual</label>
+              <label><input type="radio" name="scheduleType" value="once" /> Once</label>
+              <label><input type="radio" name="scheduleType" value="daily" /> Daily</label>
+              <label><input type="radio" name="scheduleType" value="interval" /> Repeat</label>
+            </div>
+            <div class="schedule-part" data-part="once">
+              <label class="field inline"><span>On</span><input name="onceAt" type="datetime-local" /></label>
+            </div>
+            <div class="schedule-part" data-part="daily">
+              <label class="field inline"><span>At</span><input name="dailyTime" type="time" value="09:00" /></label>
+              <div class="days" aria-label="Days">
+                <label><input type="checkbox" name="day" value="1" />Mon</label>
+                <label><input type="checkbox" name="day" value="2" />Tue</label>
+                <label><input type="checkbox" name="day" value="3" />Wed</label>
+                <label><input type="checkbox" name="day" value="4" />Thu</label>
+                <label><input type="checkbox" name="day" value="5" />Fri</label>
+                <label><input type="checkbox" name="day" value="6" />Sat</label>
+                <label><input type="checkbox" name="day" value="0" />Sun</label>
+              </div>
+              <p class="hint">No day ticked means every day.</p>
+            </div>
+            <div class="schedule-part" data-part="interval">
+              <label class="field inline">
+                <span>Every</span>
+                <input name="every" type="number" min="1" value="1" />
+                <select name="unit">
+                  <option value="minutes">minutes</option>
+                  <option value="hours" selected>hours</option>
+                  <option value="days">days</option>
+                </select>
+              </label>
+            </div>
+          </fieldset>
+          <label class="switch">
+            <input type="checkbox" name="enabled" checked />
+            <span>Enabled: scheduled runs happen while the dashboard is open</span>
+          </label>
+          <p class="form-error" id="task-error" role="alert"></p>
+        </div>
+        <footer class="dialog-foot">
+          <button type="button" class="btn ghost" data-close>Cancel</button>
+          <button type="submit" class="btn primary" id="task-save">Save task</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="/app.js"></script>
+  </body>
+</html>

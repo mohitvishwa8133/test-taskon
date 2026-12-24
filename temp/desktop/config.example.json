@@ -1,0 +1,10 @@
+{
+  "provider": {
+    "kind": "anthropic",
+    "model": "claude-sonnet-5-5",
+    "apiKey": ""
+  },
+  "reasoning": "medium",
+  "instructions": "I am <your name>. Email: <email>. Phone: <phone>. Address: <address>. When a form asks for my details, use these.",
+  "turnCap": 50
+}

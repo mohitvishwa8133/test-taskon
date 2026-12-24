@@ -14,3 +14,5 @@ coverage
 .nanobrowser
 # Measurement runs write raw data here
 fixtures/.results
+# Desktop dashboard: local data (settings with API key, tasks, run logs, Chrome sign-in profile)
+temp/data/
