@@ -39,7 +39,11 @@ export async function resolveMobileModel(settings: MobileSettings): Promise<Reso
   if (!modelName) throw new Error('No model is set. Choose one in Settings → Model.');
   const apiKey = settings.provider.apiKey;
   const local = kind === 'ollama' || kind === 'lmstudio' || kind === 'openai-compatible';
-  if (!apiKey && !local) throw new Error('No API key is saved. Add it in Settings → Model.');
+  if (!apiKey && !local) {
+    throw new Error(
+      `No API key is saved for ${kind}. Open Settings → Model, paste your key, press Load models or Test, then Save changes.`,
+    );
+  }
   const facts = await Promise.race([
     readModelInfo({ kind, modelName, apiKey, baseUrl: baseUrl || undefined }).catch(() => null),
     new Promise<null>(resolve => setTimeout(() => resolve(null), 5_000)),

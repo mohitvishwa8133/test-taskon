@@ -363,7 +363,9 @@ function defaultPrompt(): string {
   return agentSystemPrompt({ tools: toolNames(vision) });
 }
 
-function updateSettings(input: Partial<MobileSettings> & { provider?: Record<string, unknown>; clearKey?: boolean }) {
+function updateSettings(
+  input: Omit<Partial<MobileSettings>, 'provider'> & { provider?: Record<string, unknown>; clearKey?: boolean },
+) {
   const next: MobileSettings = { ...settings, provider: { ...settings.provider } };
   if (input.provider) {
     const p = input.provider;
@@ -405,16 +407,29 @@ async function api(method: string, url: URL, body: Body): Promise<{ status: numb
     const apiKey =
       input.apiKey?.trim() || (input.kind === settings.provider.kind ? settings.provider.apiKey : undefined);
     const provider = { kind: input.kind, baseUrl: input.baseUrl?.trim() || undefined, apiKey };
+    // A key typed in the form that works is kept at once, with its provider: on a phone it is easy to load the models
+    // and test, then leave without Save changes, and a task would then have no key.
+    const keep = () => {
+      const typed = input.apiKey?.trim();
+      if (!typed) return;
+      updateSettings({ provider: { kind: provider.kind, apiKey: typed, baseUrl: input.baseUrl ?? '' } });
+      changed();
+    };
     if (!id) {
+      let models;
       try {
-        return ok({ models: await providerModels(provider) });
+        models = await providerModels(provider);
       } catch (error) {
         throw new HttpError(502, error instanceof Error ? error.message : String(error));
       }
+      keep();
+      return ok({ models });
     }
     if (id === 'test') {
       if (!input.model?.trim()) throw new HttpError(400, 'Choose a model first.');
-      return ok(await testModel({ ...provider, model: input.model.trim() }));
+      const result = await testModel({ ...provider, model: input.model.trim() });
+      if (result.ok) keep();
+      return ok(result);
     }
   }
 

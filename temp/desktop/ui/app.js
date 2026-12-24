@@ -7,6 +7,17 @@ const TOKEN = window.NB_TOKEN;
 /** The TaskON Android app runs this same page, with the tasks run by the phone's own browser. */
 const MOBILE = !!window.TASKON_MOBILE;
 const DEVICE = MOBILE ? 'this phone' : 'this computer';
+/** Phone-width screens get stacked, collapsible layouts in place of wide tables and side-by-side columns. */
+const narrowScreen = window.matchMedia('(max-width: 720px)');
+/** Which collapsible sections the user opened or closed, kept across redraws. */
+const openSections = new Map();
+
+/** A collapsible card section; `key` remembers whether the user left it open. */
+function fold(key, title, body, { open = true, meta = '' } = {}) {
+  const isOpen = openSections.get(key) ?? open;
+  return `<details class="card fold" data-fold="${esc(key)}" ${isOpen ? 'open' : ''}>
+    <summary class="card-head"><h2>${esc(title)}</h2>${meta}</summary>${body}</details>`;
+}
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const esc = value =>
@@ -468,6 +479,7 @@ function renderTasks() {
     ...state.queue.map(id => state.runs.find(r => r.id === id)?.taskId),
     state.runs.find(r => r.id === state.activeRunId)?.taskId,
   ]);
+  if (narrowScreen.matches) return renderTaskCards(tasks, busy);
   $('#view').innerHTML = `<div class="card"><div class="card-body flush"><table class="table">
     <thead><tr><th>Task</th><th>Schedule</th><th>Last run</th><th>On</th><th></th></tr></thead>
     <tbody>${tasks
@@ -500,6 +512,45 @@ function renderTasks() {
         </tr>`;
       })
       .join('')}</tbody></table></div></div>`;
+}
+
+/** The tasks on a phone: one card each, with Run now always in sight and the rest folded away. */
+function renderTaskCards(tasks, busy) {
+  $('#view').innerHTML = `<div class="task-cards">${tasks
+    .map(t => {
+      const last = t.lastRunId && state.runs.find(r => r.id === t.lastRunId);
+      const key = `task-${t.id}`;
+      const next = t.enabled && t.nextRunAt ? ` · next ${fmtTime(t.nextRunAt)}` : t.enabled ? '' : ' · paused';
+      return `<details class="card task-card" data-fold="${esc(key)}" ${openSections.get(key) ? 'open' : ''}>
+        <summary>
+          <span class="task-card-title"><span class="cell-title">${esc(t.name)}</span>
+            <span class="cell-sub">${esc(scheduleText(t.schedule) + next)}</span></span>
+          ${last ? badge(last.status) : ''}
+          ${
+            busy.has(t.id)
+              ? `<button class="btn small danger" data-action="stop-task" data-id="${esc(t.id)}">Stop all</button>`
+              : `<button class="btn small primary" data-action="run-task" data-id="${esc(t.id)}">Run now</button>`
+          }
+        </summary>
+        <div class="task-card-body">
+          <div class="cell-sub">${esc(sitesLabel(t.urls))}</div>
+          <div class="summary">${esc(t.instructions)}</div>
+          <div class="cell-sub">${
+            last
+              ? `Last run <a href="#/runs/${esc(last.id)}">${esc(fmtTime(last.startedAt || last.queuedAt))}</a>`
+              : 'Never run'
+          }</div>
+          <label class="switch"><input type="checkbox" data-action="toggle-task" data-id="${esc(t.id)}" ${
+            t.enabled ? 'checked' : ''
+          } /><span>Enabled</span></label>
+          <div class="actions">
+            <button class="btn small" data-action="edit-task" data-id="${esc(t.id)}">Edit</button>
+            <button class="btn small ghost danger" data-action="delete-task" data-id="${esc(t.id)}">Delete</button>
+          </div>
+        </div>
+      </details>`;
+    })
+    .join('')}</div>`;
 }
 
 function toLocalInput(iso) {
@@ -725,6 +776,7 @@ function renderRun() {
   );
   const outcome = run.summary || run.reason;
   const tokens = run.usage ? `${(run.usage.input + run.usage.output).toLocaleString()}` : '—';
+  if (narrowScreen.matches) return renderRunNarrow(run, live, outcome, tokens);
   $('#view').innerHTML = `
     <a class="back" href="#/runs">← Task log</a>
     <div class="card"><div class="card-body">
@@ -761,6 +813,41 @@ function renderRun() {
         </div></div>
       </div>
     </section>`;
+}
+
+/** A run on a phone: the summary first, then the steps, the facts and the task, each collapsible. */
+function renderRunNarrow(run, live, outcome, tokens) {
+  const timeline = `<ol class="timeline" id="timeline">${
+    run.steps.length
+      ? run.steps.map(stepHtml).join('')
+      : `<li class="empty" id="timeline-empty">${live ? 'Waiting for the first step…' : 'No steps were recorded.'}</li>`
+  }</ol>`;
+  const facts = `<div class="card-body"><dl class="facts">
+      <div><dt>Result</dt><dd>${badge(run.status)}</dd></div>
+      <div><dt>Took</dt><dd class="num">${esc(run.status === 'queued' ? '—' : fmtDuration(run.startedAt, run.endedAt))}</dd></div>
+      <div><dt>Steps</dt><dd class="num">${run.turns || '—'}</dd></div>
+      <div><dt>Tokens</dt><dd class="num">${esc(tokens)}</dd></div>
+      <div><dt>Website</dt><dd>${run.url ? esc(run.url) : 'None (blank page)'}</dd></div>
+      <div><dt>Model</dt><dd>${esc(run.model || '—')}</dd></div>
+      <div><dt>Queued</dt><dd>${esc(fmtTime(run.queuedAt))}</dd></div>
+      <div><dt>Ended</dt><dd>${esc(fmtTime(run.endedAt))}</dd></div>
+    </dl></div>`;
+  $('#view').innerHTML = `
+    <a class="back" href="#/runs">← Task log</a>
+    <div class="card"><div class="card-head"><h2>Summary</h2>${badge(run.status)}</div><div class="card-body">
+      ${
+        outcome
+          ? `<div class="summary ${run.status === 'failed' && !run.summary ? 'failed' : ''}">${esc(outcome)}</div>`
+          : `<div class="hint">${live ? 'The summary appears when the task ends.' : 'No summary was written.'}</div>`
+      }
+    </div></div>
+    ${fold('run-steps', 'What the agent did', timeline, {
+      meta: `<span class="meta">${live ? 'Updating live' : `${run.steps.filter(s => s.kind === 'tool').length} actions`}</span>`,
+    })}
+    ${fold('run-facts', 'Details', facts, { open: false })}
+    ${fold('run-task', 'The task', `<div class="card-body"><div class="summary">${esc(run.instructions)}</div></div>`, {
+      open: false,
+    })}`;
 }
 
 // --- Settings ---------------------------------------------------------------------------------------------------
@@ -1244,6 +1331,23 @@ document.addEventListener('click', event => {
   }
   const row = event.target.closest('[data-href]');
   if (row && !event.target.closest('a, button, input')) location.hash = row.dataset.href;
+});
+
+// A collapsible section keeps the state the user left it in when the page redraws.
+document.addEventListener(
+  'toggle',
+  event => {
+    const el = event.target;
+    if (el instanceof HTMLDetailsElement && el.dataset.fold) openSections.set(el.dataset.fold, el.open);
+  },
+  true,
+);
+
+// Turning a phone, or resizing a window across the phone width, redraws the page in the other layout.
+narrowScreen.addEventListener('change', () => {
+  if (!state) return;
+  if (route.view === 'run' && openRun) renderRun();
+  else render();
 });
 
 document.addEventListener('change', event => {
